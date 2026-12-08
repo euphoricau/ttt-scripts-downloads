@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Torn Crime Success Tracker
+// @name         TTT - Crime Success Tracker
 // @namespace    local.torn.crime-odds
-// @version      1.0.1
+// @version      1.0.2
 // @description  Records the outcome of every crime you commit and shows your observed success rate on each crime option.
 // @author       John
 // @license      MIT
@@ -25,7 +25,7 @@
   if (!/[?&]sid=crimes(?:&|$)/i.test(location.search)) return;
   window.__tornCrimeOdds = true;
 
-  const VERSION = '1.0.1';
+  const VERSION = '1.0.2';
   const P = 'tcso';
   const STORE_KEY = 'tcso_stats_v1';
   const PENDING_MS = 8000;

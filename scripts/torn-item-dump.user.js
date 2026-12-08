@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Torn Item Bulk Dump
+// @name         TTT - Item Bulk Dump
 // @namespace    local.torn.item-bulk-dump
-// @version      1.0.1
+// @version      1.0.2
 // @description  Tick items (or every weapon at once) on the Items page, then dump them one click per item from a fixed button.
 // @author       John
 // @license      MIT
@@ -24,7 +24,7 @@
   if (window.top !== window.self || window.__tornItemBulkDump) return;
   window.__tornItemBulkDump = true;
 
-  const VERSION = '1.0.1';
+  const VERSION = '1.0.2';
   const P = 'tibd';
   const ROW_SELECTOR = 'li[data-item]';
   const WEAPON_LIST_SELECTOR = '#primary-items, #secondary-items, #melee-items, #temporary-items, [data-category="Primary"], [data-category="Secondary"], [data-category="Melee"], [data-category="Temporary"]';

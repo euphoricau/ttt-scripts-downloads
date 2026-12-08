@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Torn Item Bulk Dump
+// @name         TTT - Item Bulk Dump
 // @namespace    local.torn.item-bulk-dump
-// @version      1.0.1
+// @version      1.0.2
 // @description  Tick items (or every weapon at once) on the Items page, then dump them one click per item from a fixed button.
 // @author       John
 // @license      MIT

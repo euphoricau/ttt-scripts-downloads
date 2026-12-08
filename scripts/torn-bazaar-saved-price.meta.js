@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Torn Bazaar Saved-Price Filler
+// @name         TTT - Bazaar Saved-Price Filler
 // @namespace    local.torn.bazaar-saved-price
-// @version      1.1.3
+// @version      1.1.4
 // @description  Fills only already-priced Bazaar Add rows, with optional market-value adjustments.
 // @author       John
 // @license      MIT

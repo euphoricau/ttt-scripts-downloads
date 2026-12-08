@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Torn Bazaar Saved-Price Filler
+// @name         TTT - Bazaar Saved-Price Filler
 // @namespace    local.torn.bazaar-saved-price
-// @version      1.1.3
+// @version      1.1.4
 // @description  Fills only already-priced Bazaar Add rows, with optional market-value adjustments.
 // @author       John
 // @license      MIT
@@ -20,7 +20,7 @@
   if (window.top !== window.self || window.__tornBazaarSavedPriceFiller) return;
   window.__tornBazaarSavedPriceFiller = true;
 
-  const VERSION = '1.1.3';
+  const VERSION = '1.1.4';
   const IDS = {
     panel: 'tbspf-panel',
     status: 'tbspf-status',
