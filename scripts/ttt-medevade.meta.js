@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT - MedEvade
 // @namespace    https://torn.euphoric.live/
-// @version      0.1.4
+// @version      0.1.5
 // @description  Guides hospital recovery and travel using Torn's visible controls.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*

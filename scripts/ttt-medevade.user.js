@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT - MedEvade
 // @namespace    https://torn.euphoric.live/
-// @version      0.1.4
+// @version      0.1.5
 // @description  Guides hospital recovery and travel using Torn's visible controls.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -24,7 +24,11 @@
     travel: '/travelagency.php',
   };
   const recoverySources = { inventory: 'Items', armoury: 'Faction Armoury' };
-  const medicines = ['Choose in Torn', 'Small First Aid Kit', 'First Aid Kit', 'Morphine'];
+  // Every item that heals you and cuts hospital time. Blood bags are listed by type, as Torn names them.
+  // Irradiated and empty blood bags are left out: they don't heal.
+  const bloodTypes = ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'];
+  const bloodBags = bloodTypes.map((type) => 'Blood Bag : ' + type);
+  const medicines = ['Choose in Torn', 'Small First Aid Kit', 'First Aid Kit', 'Morphine', ...bloodBags];
   const destinations = {
     Mexico: ['Ciudad Juarez'], 'Cayman Islands': ['Caymans', 'George Town'], Canada: ['Toronto'],
     Hawaii: ['Honolulu'], 'United Kingdom': ['UK', 'London'], Argentina: ['Buenos Aires'],
@@ -227,7 +231,10 @@
   }
 
   function normalize(text) {
-    return String(text ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    // Spell out blood-type signs first, so "Blood Bag : A+" and "Blood Bag : A-" stay different.
+    return String(text ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+      .replace(/\b(ab|a|b|o)\s*\+/g, '$1 positive').replace(/\b(ab|a|b|o)\s*[-\u2212](?![a-z0-9])/g, '$1 negative')
+      .replace(/[^a-z0-9]+/g, ' ').trim();
   }
 
   function content() {
@@ -322,6 +329,10 @@
     const destination = selectField('Destination', choices(Object.keys(destinations)), saved.destination);
     const fare = selectField('Travel method', choices(Object.keys(fares)), saved.fare);
     fields.append(source.field, medicine.field, destination.field, fare.field);
+    const bloodNote = element('p', 'Pick your own blood type. A bag of the wrong type hurts instead of healing.', 'meta');
+    const updateBloodNote = () => { bloodNote.hidden = !bloodBags.includes(medicine.input.value); };
+    updateBloodNote();
+    medicine.input.addEventListener('change', updateBloodNote);
     const checks = element('div', '', 'checks');
     const weapons = checkField('Bring weapons', saved.weapons);
     const armour = checkField('Bring armour', saved.armour);
@@ -362,7 +373,7 @@
       });
       actions.append(start);
     }
-    panelBody.append(element('p', attempt ? 'MedEvade settings' : 'Attempt a MedEvade?', 'meta'), fields, checks, actions);
+    panelBody.append(element('p', attempt ? 'MedEvade settings' : 'Attempt a MedEvade?', 'meta'), fields, bloodNote, checks, actions);
   }
 
   function finish() {
