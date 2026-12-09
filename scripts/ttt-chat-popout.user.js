@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         TTT - Chat Popout
+// @name         TTT Chat++
 // @namespace    https://torn.euphoric.live/
-// @version      0.2.0
+// @version      0.3.0
 // @description  Torn chat in its own window, with themes, alerts, sounds, GIFs, quick replies and more.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -41,12 +41,16 @@
   // Option 3 (later): set GIF_PROXY_URL to the TTT GIF Proxy, clear GIPHY_KEY, then rotate the key.
   const GIPHY_KEY = 'amKsXP5PoR8clnMRr9RR5iyAvqrTcpwh';
   const GIF_PROXY_URL = '';
-  const VERSION = '0.2.0';
+  const VERSION = '0.3.0';
 
   const POPOUT_NAME = 'ttt-chat-popout';
   const POPOUT_HASH = 'ttt-chat-popout';
   const SETTINGS_KEY = 'ttt.chatpopout.settings.v1';
   const HEARTBEAT_KEY = 'ttt.chatpopout.heartbeat.v1';
+  // Uploaded sounds live in their own key so the settings object stays small.
+  const CUSTOM_SOUNDS_KEY = 'ttt.chatpopout.sounds.v1';
+  const CUSTOM_SOUND_LIMIT = 5;
+  const CUSTOM_SOUND_MAX_BYTES = 400 * 1024;
   const HEARTBEAT_EVERY = 2000;
   const HEARTBEAT_STALE = 7000;
   const NARROW_WIDTH = 620;
@@ -120,6 +124,27 @@
     return String(value || '').replace(/\s+/g, ' ').replace(/^open\s+/i, '').replace(/\s+chat$/i, '').replace(/\s+\d+$/, '').trim();
   }
 
+  // ---- Custom sounds: [{ id, name, data }] where data is an audio data: URL ----
+  function loadCustomSounds() {
+    try {
+      const raw = GM_getValue(CUSTOM_SOUNDS_KEY, []);
+      const list = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      return Array.isArray(list) ? list.filter((sound) => sound && /^[a-z0-9]{4,16}$/.test(sound.id) && typeof sound.name === 'string'
+        && /^data:audio\/[\w.+-]+;base64,/.test(sound.data || '')).slice(0, CUSTOM_SOUND_LIMIT) : [];
+    } catch (_) { return []; }
+  }
+  function saveCustomSounds() {
+    try { GM_setValue(CUSTOM_SOUNDS_KEY, customSounds); return true; } catch (error) {
+      console.warn('[TTT Chat++] Could not save sounds.', error);
+      return false;
+    }
+  }
+  let customSounds = loadCustomSounds();
+  function soundOptions() {
+    return { ...SOUNDS, ...Object.fromEntries(customSounds.map((sound) => [`custom:${sound.id}`, `🎵 ${sound.name}`])) };
+  }
+  function isSound(name) { return Object.hasOwn(soundOptions(), name); }
+
   // ---- Settings ----
   function loadSettings() {
     let saved = {};
@@ -132,7 +157,7 @@
       const rule = saved.rules?.[type] || {};
       rules[type] = {
         mode: ['all', 'mentions', 'mute'].includes(rule.mode) ? rule.mode : DEFAULTS.rules[type].mode,
-        sound: rule.sound === 'default' || Object.hasOwn(SOUNDS, rule.sound) ? rule.sound : 'default',
+        sound: rule.sound === 'default' || isSound(rule.sound) ? rule.sound : 'default',
       };
     }
     const list = (value, fallback) => Array.isArray(value) ? value.filter((item) => typeof item === 'string' && item.trim()).map((item) => item.trim()) : fallback;
@@ -148,7 +173,7 @@
       density: saved.density === 'compact' ? 'compact' : 'comfortable',
       timestamps: saved.timestamps !== false,
       notify: saved.notify === true,
-      sound: Object.hasOwn(SOUNDS, saved.sound) ? saved.sound : DEFAULTS.sound,
+      sound: isSound(saved.sound) ? saved.sound : DEFAULTS.sound,
       volume: clamp(Number.isFinite(Number(saved.volume)) ? Number(saved.volume) : DEFAULTS.volume, 0, 1),
       rules,
       quiet: {
@@ -168,7 +193,7 @@
     };
   }
   function saveSettings() {
-    try { GM_setValue(SETTINGS_KEY, settings); } catch (error) { console.warn('[TTT Chat Popout] Could not save settings.', error); }
+    try { GM_setValue(SETTINGS_KEY, settings); } catch (error) { console.warn('[TTT Chat++] Could not save settings.', error); }
   }
   function isHttpsUrl(value) {
     try { return new URL(value).protocol === 'https:'; } catch (_) { return false; }
@@ -229,6 +254,16 @@
   document.addEventListener('pointerdown', () => audio(), { once: true, capture: true });
   function playSound(name) {
     if (!name || name === 'none' || settings.volume <= 0) return;
+    if (name.startsWith('custom:')) {
+      const sound = customSounds.find((item) => `custom:${item.id}` === name);
+      if (!sound) return;
+      const player = new Audio(sound.data);
+      player.volume = settings.volume;
+      player.play().catch(() => {});
+      // Uploaded clips are cut off after 5 seconds so a long file can't keep playing.
+      setTimeout(() => player.pause(), 5000);
+      return;
+    }
     const ctx = audio();
     if (!ctx || ctx.state !== 'running') return;
     const notes = {
@@ -362,6 +397,8 @@
       .tcp-empty { position: absolute; inset: 0; display: grid; place-content: center; gap: 6px; padding: 24px; text-align: center; color: var(--tcp-muted); }
       .tcp-empty strong { color: var(--tcp-text); font-size: 15px; }
       #tcp-app.has-active .tcp-empty { display: none; }
+      .tcp-empty-actions { display: flex; gap: 6px; justify-content: center; margin-top: 6px; }
+      .tcp-empty-actions[hidden] { display: none; }
       .tcp-pop { position: fixed; z-index: 2147481500; top: calc(var(--tcp-top) + 4px); left: calc(var(--tcp-left) + 8px); right: 8px; max-height: 60vh; overflow: auto; padding: 8px;
         background: var(--tcp-panel); border: 1px solid rgba(127,127,127,.35); border-radius: 12px; box-shadow: 0 12px 30px rgba(0,0,0,.5); }
       .tcp-pop[hidden] { display: none; }
@@ -380,6 +417,10 @@
 
       html.tcp-popout #chatRoot { position: relative !important; z-index: 2147481001 !important; pointer-events: none !important; }
       html.tcp-popout #chatRoot [id*="chat_panel_button:"] { visibility: hidden !important; pointer-events: none !important; }
+      /* Hide all of Torn's chat bar in the popout; only the active chat window is shown. */
+      html.tcp-popout #chatRoot { visibility: hidden !important; }
+      html.tcp-popout .tcp-path { transform: none !important; filter: none !important; backdrop-filter: none !important;
+        perspective: none !important; contain: none !important; will-change: auto !important; }
       html.tcp-popout #chatRoot .tcp-item { position: fixed !important; top: var(--tcp-top) !important; left: var(--tcp-left) !important;
         right: 0 !important; bottom: 0 !important; width: auto !important; height: auto !important; max-width: none !important;
         max-height: none !important; margin: 0 !important; transform: none !important; transition: none !important;
@@ -387,7 +428,13 @@
       html.tcp-popout #chatRoot .tcp-item.tcp-active { opacity: 1 !important; visibility: visible !important; pointer-events: auto !important; }
       html.tcp-popout.tcp-overlay #chatRoot .tcp-item.tcp-active,
       html.tcp-popout.tcp-narrow-list #chatRoot .tcp-item.tcp-active { opacity: 0 !important; visibility: hidden !important; pointer-events: none !important; }
-      html.tcp-popout #chatRoot .tcp-item > *,
+      /* Chat windows found by their message box: header and footer keep their size, messages fill the rest. */
+      html.tcp-popout #chatRoot .tcp-item:not(.tcp-wrap) { display: flex !important; flex-direction: column !important; background: var(--tcp-bg) !important; color: var(--tcp-text) !important; }
+      html.tcp-popout #chatRoot .tcp-item:not(.tcp-wrap) > * { flex: 0 0 auto !important; max-width: none !important; }
+      html.tcp-popout #chatRoot .tcp-item .tcp-grow { flex: 1 1 auto !important; min-height: 0 !important; height: auto !important; max-height: none !important; display: flex !important; flex-direction: column !important; }
+      html.tcp-popout #chatRoot .tcp-item .tcp-scroll { flex: 1 1 auto !important; min-height: 0 !important; height: auto !important; max-height: none !important; overflow-y: auto !important; }
+      html.tcp-popout #chatRoot .tcp-item textarea { width: 100% !important; box-sizing: border-box !important; }
+      html.tcp-popout #chatRoot .tcp-item.tcp-wrap > *,
       html.tcp-popout #chatRoot .tcp-item [class*="root___"] { width: 100% !important; height: 100% !important; max-width: none !important;
         max-height: none !important; box-sizing: border-box !important; }
       html.tcp-popout #chatRoot .tcp-item [class*="root___"] { display: flex !important; flex-direction: column !important; background: var(--tcp-bg) !important; color: var(--tcp-text) !important; border-radius: 0 !important; }
@@ -462,13 +509,28 @@
       .forEach((box) => { if (!isUtilityBox(box)) boxes.add(box); });
     const items = [];
     const seen = new Set();
-    for (const box of boxes) {
-      const item = box.closest('[class*="item___"]') || box.parentElement;
-      if (!item || item === root || seen.has(item)) continue;
+    const add = (item, box) => {
+      if (!item || item === root || seen.has(item) || item.closest('.tcp-ui')) return;
+      if ([...seen].some((other) => other.contains(item) || item.contains(other))) return;
       seen.add(item);
-      const titleNode = $('[class*="title___"], button[class*="header___"] [title]', item);
+      const titleNode = $('[class*="title___"], button[class*="header___"] [title], [class*="title"], [class*="header"] [title], [class*="name___"]', item);
       const expanded = /visible/i.test(String(box.className || '')) || Boolean($('textarea, [class*="scrollWrapper___"], [class*="viewport___"]', box));
-      items.push({ item, box, id: String(box.id || ''), title: cleanLabel(titleNode?.getAttribute('title') || titleNode?.textContent || ''), expanded });
+      items.push({ item, box, id: String(box.id || ''), title: cleanLabel(titleNode?.getAttribute('title') || titleNode?.textContent || '').slice(0, 80), expanded });
+    };
+    for (const box of boxes) add(box.closest('[class*="item___"]') || box.parentElement, box);
+    // Fallback that doesn't rely on Torn's class names: an open chat always has a message box.
+    // Climb from it to the largest element that holds only this chat (no other message box and
+    // none of the chat bar's buttons).
+    for (const textarea of $$('textarea', root)) {
+      if (textarea.closest('.tcp-ui') || [...seen].some((item) => item.contains(textarea))) continue;
+      let item = textarea;
+      while (item.parentElement && item.parentElement !== root
+        && item.parentElement.querySelectorAll('textarea').length <= 1
+        && !item.parentElement.querySelector('[id*="chat_panel_button:"]')) item = item.parentElement;
+      // With one chat open the climb can reach the container for all chat windows; step back
+      // down through wrappers that hold nothing else.
+      while (item.childElementCount === 1 && item.firstElementChild.contains(textarea) && item.firstElementChild !== textarea) item = item.firstElementChild;
+      add(item, item);
     }
     return items;
   }
@@ -495,6 +557,57 @@
       if (best) { assignments.set(tab.key, best); claimed.add(best.item); }
     }
     return assignments;
+  }
+
+  // ---- Diagnostics: the shape of Torn's chat (tags, ids, classes; no message text) ----
+  let diagnosticsExtra = () => ({});
+  function outline(node, depth, out, budget) {
+    if (budget.n++ > 500 || depth > 10) return out;
+    const classes = typeof node.className === 'string' ? node.className.split(/\s+/).filter((name) => name && !name.startsWith('tcp-')).slice(0, 4) : [];
+    const marks = [...node.classList].filter((name) => name.startsWith('tcp-')).join(',');
+    out.push(`${'  '.repeat(depth)}${node.tagName.toLowerCase()}${node.id ? `#${node.id}` : ''}${classes.length ? `.${classes.join('.')}` : ''}`
+      + `${node.children.length ? ` (${node.children.length})` : ''}${marks ? ` [${marks}]` : ''}`);
+    const kids = [...node.children];
+    kids.slice(0, 6).forEach((kid) => outline(kid, depth + 1, out, budget));
+    if (kids.length > 6) out.push(`${'  '.repeat(depth + 1)}… ${kids.length - 6} more`);
+    return out;
+  }
+  function chatDiagnostics() {
+    const root = document.getElementById('chatRoot');
+    const lines = [`TTT Chat++ v${VERSION} diagnostics`, `Page: ${location.pathname}  Window: ${innerWidth}x${innerHeight}  Popout: ${isPopout}`, ''];
+    if (!root) lines.push('#chatRoot: NOT FOUND');
+    else {
+      const tabs = getTabs(root);
+      const chats = getChatItems(root);
+      lines.push(`Chat buttons (${tabs.length}):`, ...tabs.map((tab) => `  ${tab.key} | ${tab.label} | ${tab.type} | unread ${tab.unread}`));
+      lines.push(`Chat windows (${chats.length}):`, ...chats.map((chat) => `  id=${chat.id || '-'} | title=${chat.title || '-'} | open=${chat.expanded} | ${chat.item.tagName.toLowerCase()}.${String(chat.item.className).split(/\s+/).slice(0, 3).join('.')}`));
+      lines.push(`Text boxes in chat: ${$$('textarea', root).length}`);
+    }
+    const outside = $$('textarea').filter((node) => !root?.contains(node) && !node.closest('.tcp-ui'));
+    if (outside.length) {
+      lines.push(`Text boxes outside #chatRoot (${outside.length}):`);
+      for (const node of outside.slice(0, 5)) {
+        const chain = [];
+        for (let up = node; up && up !== document.body && chain.length < 8; up = up.parentElement) chain.push(`${up.tagName.toLowerCase()}${up.id ? `#${up.id}` : ''}${typeof up.className === 'string' && up.className ? `.${up.className.split(/\s+/)[0]}` : ''}`);
+        lines.push(`  ${chain.join(' < ')}`);
+      }
+    }
+    try { lines.push('', 'Popout state:', JSON.stringify(diagnosticsExtra())); } catch (_) { /* ignore */ }
+    if (root) lines.push('', '#chatRoot outline:', ...outline(root, 0, [], { n: 0 }));
+    return lines.join('\n');
+  }
+  function copyDiagnostics() {
+    const text = chatDiagnostics();
+    const fallback = () => {
+      const box = el('textarea', { class: 'tcp-input', readonly: true, style: 'width:100%;min-height:50vh;font:11px monospace' }, text);
+      const wrap = el('div', { id: 'tcp-settings', class: 'tcp-ui', onclick: (event) => { if (event.target === wrap) wrap.remove(); } },
+        el('div', { class: 'tcp-modal' }, el('p', { text: 'Copy this (Ctrl+A, Ctrl+C) and send it to EuphoricAU. It has no message text.' }), box));
+      document.getElementById('tcp-settings')?.remove();
+      document.body.append(wrap);
+      box.select();
+    };
+    if (navigator.clipboard?.writeText) navigator.clipboard.writeText(text).then(() => toast('Chat diagnostics copied. Paste them to EuphoricAU.'), fallback);
+    else fallback();
   }
 
   // ---- Message enhancements: inline GIFs and mention highlights ----
@@ -566,9 +679,10 @@
     if (keywordPattern && keywordPattern.test(node.textContent || '')) {
       // Mark the smallest element that holds the text, so whole chat boxes are never highlighted.
       // A big re-render (e.g. a chat opening) is split into its children.
-      const leafish = node.childElementCount <= 6 && (node.textContent || '').length < 600 && !node.querySelector('textarea');
-      if (leafish) { node.classList.add('tcp-mention'); mention = true; }
-      else for (const child of node.children) mention = enhance(child) || mention;
+      const small = (node.textContent || '').length < 600 && !node.querySelector('textarea') && !node.matches('textarea');
+      const matching = [...node.children].filter((child) => keywordPattern.test(child.textContent || ''));
+      if (small && !matching.length) { node.classList.add('tcp-mention'); mention = true; }
+      else for (const child of (small ? matching : node.children)) mention = enhance(child) || mention;
     }
     if (settings.gifInline) {
       for (const link of node.matches('a[href]') ? [node] : $$('a[href]', node)) {
@@ -661,21 +775,64 @@
       el('input', { type: 'color', value: settings.colours[key] || THEMES[settings.theme][key],
         oninput: (event) => update(() => { settings.colours[key] = event.target.value; }) }))));
 
-    const soundOptions = { default: 'Default', ...SOUNDS };
+    const ruleSounds = { default: 'Default', ...soundOptions() };
     const rules = el('table', { class: 'tcp-rules' }, CHAT_TYPES.map((type) => el('tr', {},
       el('td', { text: TYPE_LABELS[type] }),
       el('td', {}, select({ all: 'All messages', mentions: 'Mentions only', mute: 'Muted' }, settings.rules[type].mode,
         (value) => update(() => { settings.rules[type].mode = value; }))),
-      el('td', {}, select(soundOptions, settings.rules[type].sound, (value) => update(() => { settings.rules[type].sound = value; }))))));
+      el('td', {}, select(ruleSounds, settings.rules[type].sound, (value) => update(() => { settings.rules[type].sound = value; }))))));
 
     const lines = (key, placeholder) => el('textarea', { class: 'tcp-input', placeholder,
       onchange: (event) => update(() => { settings[key] = event.target.value.split(/\n|,/).map((line) => line.trim()).filter(Boolean); }) },
     settings[key].join('\n'));
 
+    // Upload your own alert sounds (short clips; stored in this browser only).
+    const soundUpload = el('input', { type: 'file', accept: 'audio/*', hidden: true, onchange: (event) => {
+      const file = event.target.files?.[0];
+      event.target.value = '';
+      if (!file) return;
+      if (!/^audio\//.test(file.type)) { toast('That file is not a sound.'); return; }
+      if (file.size > CUSTOM_SOUND_MAX_BYTES) { toast(`Sounds must be under ${Math.round(CUSTOM_SOUND_MAX_BYTES / 1024)} KB. Try a shorter clip.`); return; }
+      if (customSounds.length >= CUSTOM_SOUND_LIMIT) { toast(`You can keep up to ${CUSTOM_SOUND_LIMIT} sounds. Remove one first.`); return; }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const data = String(reader.result || '');
+        if (!/^data:audio\/[\w.+-]+;base64,/.test(data)) { toast('That sound could not be read.'); return; }
+        const id = Math.random().toString(36).slice(2, 10).padEnd(4, '0');
+        const name = file.name.replace(/\.[^.]+$/, '').replace(/\s+/g, ' ').trim().slice(0, 30) || 'My sound';
+        customSounds = [...customSounds, { id, name, data }];
+        if (!saveCustomSounds()) { customSounds = customSounds.filter((sound) => sound.id !== id); toast('Could not save that sound.'); return; }
+        update(() => { settings.sound = `custom:${id}`; });
+        playSound(settings.sound);
+        toast(`Added "${name}" and made it your default sound.`);
+        openSettings();
+      };
+      reader.onerror = () => toast('That sound could not be read.');
+      reader.readAsDataURL(file);
+    } });
+    const removeSound = (id) => {
+      customSounds = customSounds.filter((sound) => sound.id !== id);
+      saveCustomSounds();
+      update(() => {
+        if (settings.sound === `custom:${id}`) settings.sound = DEFAULTS.sound;
+        for (const type of CHAT_TYPES) if (settings.rules[type].sound === `custom:${id}`) settings.rules[type].sound = 'default';
+      });
+      openSettings();
+    };
+    const customSoundList = el('div', {},
+      customSounds.map((sound) => el('div', { class: 'tcp-row' },
+        el('span', { text: `🎵 ${sound.name}`, style: 'flex:1' }),
+        el('button', { class: 'tcp-btn', type: 'button', text: 'Play', onclick: () => playSound(`custom:${sound.id}`) }),
+        el('button', { class: 'tcp-btn', type: 'button', text: 'Remove', onclick: () => removeSound(sound.id) }))),
+      el('div', { class: 'tcp-row' },
+        el('button', { class: 'tcp-btn', type: 'button', text: '⬆ Upload a sound', disabled: customSounds.length >= CUSTOM_SOUND_LIMIT, onclick: () => soundUpload.click() }),
+        el('span', { class: 'tcp-note', text: `MP3, WAV or OGG, under ${Math.round(CUSTOM_SOUND_MAX_BYTES / 1024)} KB, up to ${CUSTOM_SOUND_LIMIT} sounds. Plays for at most 5 seconds.` }),
+        soundUpload));
+
     const usingBuiltIn = !settings.giphyKey && (GIF_PROXY_URL || GIPHY_KEY);
     const wrap = el('div', { id: 'tcp-settings', class: 'tcp-ui', onclick: (event) => { if (event.target === wrap) close(); } },
-      el('div', { class: 'tcp-modal', role: 'dialog', 'aria-label': 'Chat Popout settings' },
-        el('div', { class: 'tcp-head' }, el('div', {}, el('small', { class: 'tcp-note', text: 'TTT · That Torn Tool' }), el('h2', { text: 'Chat Popout settings' })),
+      el('div', { class: 'tcp-modal', role: 'dialog', 'aria-label': 'Chat++ settings' },
+        el('div', { class: 'tcp-head' }, el('div', {}, el('small', { class: 'tcp-note', text: 'TTT · That Torn Tool' }), el('h2', { text: 'Chat++ settings' })),
           el('button', { class: 'tcp-btn tcp-icon', type: 'button', 'aria-label': 'Close', text: '×', onclick: close })),
 
         el('h3', { text: 'Popout window' }),
@@ -705,13 +862,15 @@
         el('h3', { text: 'Alerts' }),
         el('p', { text: 'Alerts come from the popout window only, so you never get them twice.' }),
         el('div', { class: 'tcp-row' }, check('Desktop notifications', 'notify'),
-          el('button', { class: 'tcp-btn', type: 'button', text: 'Test', onclick: () => notify('TTT Chat Popout', 'Notifications are working.') })),
+          el('button', { class: 'tcp-btn', type: 'button', text: 'Test', onclick: () => notify('TTT Chat++', 'Notifications are working.') })),
         el('div', { class: 'tcp-row' },
-          el('label', {}, 'Default sound', select(SOUNDS, settings.sound, (value) => update(() => { settings.sound = value; }))),
+          el('label', {}, 'Default sound', select(soundOptions(), settings.sound, (value) => update(() => { settings.sound = value; }))),
           el('label', {}, 'Volume', el('input', { type: 'range', min: 0, max: 1, step: 0.05, value: settings.volume,
             oninput: (event) => update(() => { settings.volume = Number(event.target.value); }) })),
           el('button', { class: 'tcp-btn', type: 'button', text: 'Play', onclick: () => playSound(settings.sound) })),
         el('p', { text: 'Browsers only allow sounds after you click somewhere in the popout once.' }),
+        el('div', { class: 'tcp-note', text: 'Your sounds' }),
+        customSoundList,
         rules,
         el('div', { class: 'tcp-row' },
           el('label', {}, el('input', { type: 'checkbox', checked: settings.quiet.on, onchange: (event) => update(() => { settings.quiet.on = event.target.checked; }) }), 'Quiet hours'),
@@ -741,7 +900,9 @@
             if (!confirm('Remove all saved GIFs?')) return;
             update(() => { settings.savedGifs = []; }); openSettings();
           } })),
-        el('p', { text: `TTT Chat Popout v${VERSION} · Restyles Torn's own chat. It never sends messages for you.` }),
+        el('div', { class: 'tcp-row' }, el('button', { class: 'tcp-btn', type: 'button', text: 'Copy chat diagnostics', onclick: copyDiagnostics }),
+          el('span', { class: 'tcp-note', text: 'If chats don\'t show, send these to EuphoricAU. No message text is included.' })),
+        el('p', { text: `TTT Chat++ v${VERSION} · Restyles Torn's own chat. It never sends messages for you.` }),
       ));
     document.body.append(wrap);
     wrap.querySelector('button')?.focus();
@@ -809,7 +970,7 @@
       const extra = el('div', { class: 'tcp-dock-extra' },
         alive && settings.hideElsewhere ? el('button', { class: 'tcp-btn', type: 'button', text: showHere ? 'Hide chat here' : 'Show chat here',
           onclick: () => { showHere = !showHere; render(true); } }) : null,
-        el('button', { class: 'tcp-btn tcp-icon', type: 'button', 'aria-label': 'Chat Popout settings', title: 'Chat Popout settings', text: '⚙', onclick: openSettings }));
+        el('button', { class: 'tcp-btn tcp-icon', type: 'button', 'aria-label': 'Chat++ settings', title: 'Chat++ settings', text: '⚙', onclick: openSettings }));
       launcher.replaceChildren(dock, extra);
     }
 
@@ -865,6 +1026,7 @@
       root: null, tabs: [], assignments: new Map(), itemKeys: new WeakMap(), selected: null,
       previousUnread: new Map(), recentMention: new Map(), lastAlert: new Map(), quietUntil: Date.now() + 4000,
       narrowView: 'list', blinkOn: false, latestLabel: '', scanTimer: 0, signature: '', foundChat: false,
+      learned: new Map(), pending: null, selectedAt: 0,
     };
 
     // Layout
@@ -872,13 +1034,16 @@
     const title = el('div', { class: 'tcp-title', text: 'Choose a chat' });
     const search = el('input', { class: 'tcp-input', type: 'search', placeholder: 'Search chat', 'aria-label': 'Search this chat', oninput: () => applySearch() });
     const stage = el('div', { class: 'tcp-stage' },
-      el('div', { class: 'tcp-empty' }, el('strong', { text: 'Your chats live here' }), el('span', { class: 'tcp-empty-text', text: 'Waiting for Torn chat to load…' })));
+      el('div', { class: 'tcp-empty' }, el('strong', { text: 'Your chats live here' }), el('span', { class: 'tcp-empty-text', text: 'Waiting for Torn chat to load…' }),
+        el('div', { class: 'tcp-empty-actions', hidden: true },
+          el('button', { class: 'tcp-btn', type: 'button', text: 'Try again', onclick: () => { const key = state.selected; state.learned.delete(key); state.pending = null; selectChat(key); } }),
+          el('button', { class: 'tcp-btn', type: 'button', text: 'Copy chat diagnostics', onclick: copyDiagnostics }))));
     // Outside #tcp-app so it can sit above Torn's chat box, which is layered over the app.
     const pop = el('div', { class: 'tcp-pop tcp-ui', hidden: true });
     document.body.append(pop);
     const app = el('div', { id: 'tcp-app', class: 'tcp-ui view-list' },
       el('aside', { class: 'tcp-side' },
-        el('div', { class: 'tcp-brand' }, el('div', {}, el('small', { text: 'TTT · That Torn Tool' }), el('strong', { text: 'Chat' })),
+        el('div', { class: 'tcp-brand' }, el('div', {}, el('small', { text: 'TTT · That Torn Tool' }), el('strong', { text: 'Chat++' })),
           el('button', { class: 'tcp-btn tcp-icon', type: 'button', title: 'Settings', 'aria-label': 'Settings', text: '⚙', onclick: openSettings })),
         list),
       el('section', { class: 'tcp-main' },
@@ -973,11 +1138,15 @@
       const tab = state.tabs.find((candidate) => candidate.key === key);
       if (!tab) return;
       state.selected = key;
+      state.selectedAt = Date.now();
       state.quietUntil = Math.max(state.quietUntil, Date.now() + 1500);
       setNarrowView('chat');
       closePop();
+      scan();
       const assigned = state.assignments.get(key);
       if (!assigned || !assigned.expanded) {
+        // Remember which chat windows were already open, so the one Torn opens next is ours.
+        state.pending = { key, at: Date.now(), before: new Set(getChatItems(state.root || document).filter((chat) => chat.expanded).map((chat) => chat.item)) };
         tab.button.click();
         scheduleScan(40);
         setTimeout(() => scheduleScan(0), 250);
@@ -992,6 +1161,16 @@
       const item = activeItem();
       app.classList.toggle('has-active', Boolean(item));
       item?.classList.add('tcp-active');
+      // A transform or filter on any parent would pin the chat window to that parent instead of
+      // the popout, so clear them along the way up to the chat root.
+      const path = new Set();
+      for (let node = item?.parentElement; node && node !== document.body; node = node.parentElement) {
+        path.add(node);
+        if (node === state.root) break;
+      }
+      $$('.tcp-path').forEach((node) => { if (!path.has(node)) node.classList.remove('tcp-path'); });
+      path.forEach((node) => node.classList.add('tcp-path'));
+      if (item && !item.querySelector('.tcp-scroll')) sizeActive(item);
       layout();
     }
 
@@ -1008,7 +1187,11 @@
       const tabs = getTabs(root);
       const chats = getChatItems(root);
       const assignments = assignItems(tabs, chats);
-      chats.forEach((chat) => chat.item.classList.add('tcp-item'));
+      adoptUnmatched(tabs, chats, assignments);
+      // Untag anything that is no longer a chat window: a hidden wrapper would hide the chat inside it.
+      const current = new Set(chats.map((chat) => chat.item));
+      $$('.tcp-item', root).forEach((node) => { if (!current.has(node)) node.classList.remove('tcp-item', 'tcp-active'); });
+      chats.forEach((chat) => { chat.item.classList.add('tcp-item'); chat.item.classList.toggle('tcp-wrap', chat.item !== chat.box); });
       assignments.forEach((chat, key) => state.itemKeys.set(chat.item, key));
       state.tabs = tabs;
       state.assignments = assignments;
@@ -1025,6 +1208,35 @@
       renderList();
       applyActive();
       updateBadges();
+    }
+    // When Torn's chat windows can't be matched to a chat by id or title, match them by what we
+    // saw happen: the window that opened after we clicked a chat belongs to that chat.
+    function adoptUnmatched(tabs, chats, assignments) {
+      const claimed = new Set([...assignments.values()].map((chat) => chat.item));
+      const take = (key, chat) => { assignments.set(key, chat); claimed.add(chat.item); state.learned.set(key, chat.item); };
+      const free = () => chats.filter((chat) => chat.expanded && !claimed.has(chat.item));
+      for (const [key, item] of state.learned) {
+        if (!item.isConnected) { state.learned.delete(key); continue; }
+        if (assignments.has(key) || !tabs.some((tab) => tab.key === key)) continue;
+        const chat = chats.find((candidate) => candidate.item === item && !claimed.has(item));
+        if (chat) take(key, chat);
+      }
+      const pending = state.pending;
+      if (pending && Date.now() - pending.at < 6000 && !assignments.has(pending.key)) {
+        const fresh = free().filter((chat) => !pending.before.has(chat.item));
+        if (fresh.length) { take(pending.key, fresh[fresh.length - 1]); state.pending = null; return; }
+        // Our click closed a window instead: that chat was already open, just not recognised.
+        // Open it again once; the window that comes back is this chat.
+        const stillOpen = new Set(chats.filter((chat) => chat.expanded).map((chat) => chat.item));
+        const closed = [...pending.before].some((item) => !stillOpen.has(item));
+        const tab = tabs.find((candidate) => candidate.key === pending.key);
+        if (closed && !pending.reopened && tab) {
+          state.pending = { key: pending.key, at: Date.now(), before: stillOpen, reopened: true };
+          tab.button.click();
+          scheduleScan(60);
+          setTimeout(() => scheduleScan(0), 300);
+        }
+      }
     }
     function scheduleScan(delay = 120) {
       clearTimeout(state.scanTimer);
@@ -1109,7 +1321,7 @@
       beat(true, total);
       const focused = document.hasFocus();
       state.blinkOn = !focused && total > 0 ? !state.blinkOn : false;
-      const base = total ? `(${total}) TTT Chat` : 'TTT Chat';
+      const base = total ? `(${total}) TTT Chat++` : 'TTT Chat++';
       const next = state.blinkOn ? `💬 ${total} new${state.latestLabel ? ` · ${state.latestLabel}` : ''}` : base;
       if (document.title !== next) document.title = next;
       if (!state.foundChat && Date.now() - startedAt > 20000) {
@@ -1117,7 +1329,13 @@
         if (empty) empty.textContent = "Torn's chat wasn't found on this page. Choose another page in settings (⚙), or check that chat is enabled in Torn.";
       } else if (state.foundChat && !activeItem()) {
         const empty = $('.tcp-empty-text', app);
-        if (empty) empty.textContent = 'Choose a chat from the list.';
+        const missing = state.selected && Date.now() - state.selectedAt > 3000;
+        const text = !state.selected ? 'Choose a chat from the list.'
+          : missing ? "Torn didn't show this chat's window, so it can't be displayed here yet. Try again, or copy the chat diagnostics and send them to EuphoricAU."
+            : 'Opening chat…';
+        if (empty && empty.textContent !== text) empty.textContent = text;
+        const actions = $('.tcp-empty-actions', app);
+        if (actions) actions.hidden = !missing;
       }
     }
     const startedAt = Date.now();
@@ -1127,8 +1345,24 @@
 
     // Search, jumps and the message box tools.
     function viewport(item) {
-      return $$('[class*="scrollWrapper___"], [class*="viewport___"]', item).find((node) => node.scrollHeight > node.clientHeight + 4)
-        || $('[class*="scrollWrapper___"], [class*="viewport___"]', item);
+      if (!item) return null;
+      const known = $$('[class*="scrollWrapper___"], [class*="viewport___"]', item);
+      if (known.length) return known.find((node) => node.scrollHeight > node.clientHeight + 4) || known[0];
+      // Unknown class names: the scrolling element, or else the element holding the most rows.
+      const scrolling = $$('*', item).filter((node) => !node.matches('textarea') && /(auto|scroll)/.test(getComputedStyle(node).overflowY));
+      if (scrolling.length) return scrolling.sort((a, b) => b.scrollHeight - a.scrollHeight)[0];
+      let best = null, bestCount = 1;
+      for (const node of $$('*', item).slice(0, 600)) if (node.childElementCount > bestCount && !node.querySelector('textarea')) { best = node; bestCount = node.childElementCount; }
+      return best;
+    }
+    // In windows found by their message box, let the message list take the free space.
+    function sizeActive(item) {
+      $$('.tcp-grow, .tcp-scroll', state.root || document).forEach((node) => node.classList.remove('tcp-grow', 'tcp-scroll'));
+      if (!item || item.classList.contains('tcp-wrap')) return;
+      const scroller = viewport(item);
+      if (!scroller || scroller === item) return;
+      scroller.classList.add('tcp-scroll');
+      for (let node = scroller.parentElement; node && node !== item; node = node.parentElement) node.classList.add('tcp-grow');
     }
     function messageRows(item) {
       const scroller = viewport(item);
@@ -1239,6 +1473,14 @@
       else closePop();
     });
 
+    diagnosticsExtra = () => ({
+      selected: state.selected,
+      pending: state.pending ? { key: state.pending.key, ageMs: Date.now() - state.pending.at, reopened: Boolean(state.pending.reopened) } : null,
+      matched: Object.fromEntries([...state.assignments].map(([key, chat]) => [key, chat.id || chat.title || chat.item.tagName])),
+      learned: [...state.learned.keys()],
+      active: Boolean(activeItem()),
+      activeRect: (() => { const rect = activeItem()?.getBoundingClientRect(); return rect ? [rect.left, rect.top, rect.width, rect.height].map(Math.round) : null; })(),
+    });
     layout();
     scan();
     setInterval(() => { if (!state.root || !state.root.isConnected) scan(); }, 4000);
@@ -1259,7 +1501,10 @@
     injectStyles();
     rerender = isPopout ? runPopout() : runTab();
     if (typeof GM_addValueChangeListener === 'function') {
-      GM_addValueChangeListener(SETTINGS_KEY, (_name, _old, _new, remote) => { if (remote) { settings = loadSettings(); applySettings(); } });
+      // Sounds load first: settings that point at a newly uploaded sound must still validate.
+      const reload = (_name, _old, _new, remote) => { if (remote) { customSounds = loadCustomSounds(); settings = loadSettings(); applySettings(); } };
+      GM_addValueChangeListener(SETTINGS_KEY, reload);
+      GM_addValueChangeListener(CUSTOM_SOUNDS_KEY, reload);
     }
   }
   init();
