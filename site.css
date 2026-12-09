@@ -19,7 +19,7 @@ a { color: var(--link); text-underline-offset: .2em; }
 .shell { width: min(47rem, 100%); margin: auto; padding: clamp(1rem, 5vw, 2.5rem); }
 .dashboard { display: inline-flex; align-items: center; min-height: 44px; font-size: .9rem; font-weight: 700; }
 h1 { margin: .25rem 0 .5rem; font-size: clamp(2rem, 6vw, 3rem); line-height: 1.1; }
-.intro, .install-help, .updates, footer { color: var(--muted); line-height: 1.5; }
+.intro, .install-help, .updates { color: var(--muted); line-height: 1.5; }
 .intro { margin: 0 0 1.5rem; max-width: 58ch; }
 .filters { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem .75rem; margin-bottom: .75rem; }
 .filters label { font-size: .875rem; font-weight: 650; }
@@ -47,7 +47,8 @@ h1 { margin: .25rem 0 .5rem; font-size: clamp(2rem, 6vw, 3rem); line-height: 1.1
 .install-help summary { color: var(--link); cursor: pointer; }
 .install-help p { margin: .35rem 0 0; }
 .updates { margin: 1rem 0 .65rem; font-size: .875rem; }
-footer { font-size: .85rem; }
+footer { color: #748292; font-size: .76rem; line-height: 1.5; }
+footer a { color: #a9b6c4; font-weight: 700; }
 
 @media (max-width: 480px) {
   .script { align-items: flex-start; flex-direction: column; gap: .5rem; }
