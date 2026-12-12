@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT - MedEvade
 // @namespace    https://torn.euphoric.live/
-// @version      0.1.5
+// @version      0.1.6
 // @description  Guides hospital recovery and travel using Torn's visible controls.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -56,15 +56,33 @@
   const styles = element('style');
   styles.textContent = `
     :host { all: initial; position: fixed; z-index: 2147483000; top: 68%;
-      right: max(8px, env(safe-area-inset-right)); font: 14px/1.4 system-ui, sans-serif; color: #f4f7fb; }
+      right: max(8px, env(safe-area-inset-right)); font: 14px/1.4 system-ui, sans-serif; color: var(--text);
+      /* Clause: the original MedEvade colours, and the default. */
+      --text: #f4f7fb; --dock-line: #78414b; --dock-bg: #24161d; --dock-open-bg: #3a202a; --dock-open-line: #f47880;
+      --line: #35404f; --panel: #111720; --heading: #f4f7fb; --muted: #adb8c6; --status: #b9deff; --link: #b9deff;
+      --label: #d9e1eb; --field-line: #394655; --field-bg: #0b0f16; --accent: #f47880; --action-bg: #1b2632;
+      --action-text: #e6ecf5; --action-hover: #283746; --primary: #ff939a; --primary-hover: #ffadb3; --on-primary: #211016;
+      --focus: #80c8ff; --shadow: #000b; }
+    :host([data-theme="ttt"]) {
+      --text: #f3ecfd; --dock-line: #4a4b6e; --dock-bg: #101118; --dock-open-bg: #25263a; --dock-open-line: #941cf1;
+      --line: #2f3047; --panel: #101118; --heading: #f3ecfd; --muted: #bdb1d1; --status: #dbc2f7; --link: #dbc2f7;
+      --label: #e4d9f5; --field-line: #4a4b6e; --field-bg: #191a26; --accent: #941cf1; --action-bg: #25263a;
+      --action-text: #f3ecfd; --action-hover: #30324a; --primary: #941cf1; --primary-hover: #a63ff5; --on-primary: #fff;
+      --focus: #dbc2f7; --shadow: #000c; }
+    :host([data-theme="light"]) {
+      --text: #16131f; --dock-line: #5a0fa0; --dock-bg: #5a0fa0; --dock-open-bg: #7b14c9; --dock-open-line: #16131f;
+      --line: #d9d0e8; --panel: #ffffff; --heading: #16131f; --muted: #514963; --status: #5a0fa0; --link: #5a0fa0;
+      --label: #2a2438; --field-line: #a89cc0; --field-bg: #f5f2fa; --accent: #7b14c9; --action-bg: #f5f2fa;
+      --action-text: #16131f; --action-hover: #ebe5f5; --primary: #7b14c9; --primary-hover: #6610aa; --on-primary: #fff;
+      --focus: #7b14c9; --shadow: #16131f55; }
     :host([hidden]), [hidden] { display: none !important; }
     *, *::before, *::after { box-sizing: border-box; }
     button, a, select, input { font: inherit; }
     button, a { cursor: pointer; }
-    :focus-visible { outline: 2px solid #80c8ff; outline-offset: 3px; }
+    :focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
     .dock { width: 46px; height: 46px; display: grid; place-items: center; padding: 0;
-      border: 1px solid #78414b; border-radius: 12px; background: #24161d; box-shadow: 0 8px 24px #0008; }
-    .dock[aria-expanded="true"] { background: #3a202a; border-color: #f47880; }
+      border: 1px solid var(--dock-line); border-radius: 12px; background: var(--dock-bg); box-shadow: 0 8px 24px #0008; }
+    .dock[aria-expanded="true"] { background: var(--dock-open-bg); border-color: var(--dock-open-line); }
     .mark { position: relative; width: 25px; height: 25px; background: #ffe4e5;
       clip-path: polygon(34% 0,66% 0,66% 34%,100% 34%,100% 66%,66% 66%,66% 100%,34% 100%,34% 66%,0 66%,0 34%,34% 34%); }
     .mark::after { content: ''; position: absolute; inset: 4px; background: #982d40; transform: rotate(32deg);
@@ -72,30 +90,35 @@
     .panel { position: absolute; width: min(340px, calc(100vw - 20px)); right: 0; bottom: 54px;
       max-height: min(calc(68vh - 64px), 525px); max-height: min(calc(68dvh - 64px), 525px);
       overflow: auto; overscroll-behavior: contain;
-      border: 1px solid #35404f; border-radius: 14px; background: #111720; padding: 13px; box-shadow: 0 14px 45px #000b; }
+      border: 1px solid var(--line); border-radius: 14px; background: var(--panel); padding: 13px; box-shadow: 0 14px 45px var(--shadow); }
     .header { display: flex; align-items: start; justify-content: space-between; gap: 8px; margin-bottom: 9px; }
-    .brand { display: block; color: #ffa0a8; font-size: 10px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; }
-    h2 { margin: 0; color: #f4f7fb; line-height: 1.2; font-size: 20px; }
+    .heading { display: grid; justify-items: start; gap: 8px; }
+    .lockup { display: inline-grid; justify-items: center; gap: 5px; padding: 7px 9px 6px; border-radius: 8px; background: #101118; color: #dbc2f7; }
+    .lockup svg { width: 54px; height: auto; display: block; }
+    .lockup span { font: 800 9px/1 system-ui, sans-serif; letter-spacing: .22em; margin-right: -.22em; white-space: nowrap; }
+    h2 { margin: 0; color: var(--heading); line-height: 1.2; font-size: 20px; }
     p { margin: 0 0 8px; }
-    .meta { color: #adb8c6; font-size: 12px; }
-    .status { min-height: 19px; margin: 6px 0 0; color: #b9deff; font-size: 12px; }
+    .meta { color: var(--muted); font-size: 12px; }
+    .status { min-height: 19px; margin: 6px 0 0; color: var(--status); font-size: 12px; }
     .status:empty { display: none; }
-    .donation { margin: 10px 0 0; padding-top: 7px; border-top: 1px solid #35404f; }
-    .donation a { color: #b9deff; }
+    .donation { margin: 10px 0 0; padding-top: 7px; border-top: 1px solid var(--line); }
+    .donation a { color: var(--link); }
+    .theme { display: flex; align-items: center; gap: 8px; margin: 10px 0 0; color: var(--muted); font-size: 12px; font-weight: 650; }
+    .theme select { width: auto; min-height: 32px; }
     .fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 7px; margin: 8px 0; }
-    label { display: grid; gap: 3px; color: #d9e1eb; font-weight: 650; font-size: 12px; }
-    select { width: 100%; min-height: 38px; padding: 5px 7px; border: 1px solid #394655;
-      border-radius: 8px; background: #0b0f16; color: #f4f7fb; }
+    label { display: grid; gap: 3px; color: var(--label); font-weight: 650; font-size: 12px; }
+    select { width: 100%; min-height: 38px; padding: 5px 7px; border: 1px solid var(--field-line);
+      border-radius: 8px; background: var(--field-bg); color: var(--text); }
     .checks { display: flex; flex-wrap: wrap; gap: 2px 12px; margin: 7px 0; }
     .check { display: inline-flex; align-items: center; min-height: 28px; gap: 5px; }
-    .check input { accent-color: #f47880; }
+    .check input { accent-color: var(--accent); }
     .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
     .action { display: inline-flex; align-items: center; justify-content: center; min-height: 38px; padding: 6px 9px;
-      border: 1px solid #394655; border-radius: 8px; background: #1b2632; color: #e6ecf5;
+      border: 1px solid var(--field-line); border-radius: 8px; background: var(--action-bg); color: var(--action-text);
       text-decoration: none; font-weight: 700; font-size: 12px; text-align: center; }
-    .action:hover { background: #283746; }
-    .primary { background: #ff939a; border-color: #ff939a; color: #211016; }
-    .primary:hover { background: #ffadb3; }
+    .action:hover { background: var(--action-hover); }
+    .primary { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
+    .primary:hover { background: var(--primary-hover); }
     .close { min-width: 32px; min-height: 32px; padding: 0; font-size: 19px; }
   `;
   const nativeStyle = element('style');
@@ -118,11 +141,19 @@
   panel.id = 'medevade-panel';
   panel.hidden = true;
   const header = element('div', '', 'header');
-  const heading = element('div');
+  const heading = element('div', '', 'heading');
   const title = element('h2', 'MedEvade');
   title.id = 'medevade-title';
   panel.setAttribute('aria-labelledby', title.id);
-  heading.append(element('span', 'TTT · That Torn Tool', 'brand'), title);
+  // TTT symbol (README-branding.md) with the script name in capitals beneath it.
+  const lockup = element('span', '', 'lockup');
+  lockup.setAttribute('role', 'img');
+  lockup.setAttribute('aria-label', 'TTT MedEvade');
+  lockup.innerHTML = '<svg viewBox="0 0 1080 550" aria-hidden="true" focusable="false"><path fill="#DBC2F7" d="M0 0H446V142H296V549H149V142H0ZM635 0H1080V142H931V549H784V142H635Z"/><path fill="#941CF1" fill-rule="evenodd" d="M448 0H633V398H782V549H299V398H448ZM467 19V417H318V530H763V417H614V19Z"/></svg>';
+  const lockupWord = element('span', 'TTT MEDEVADE');
+  lockupWord.setAttribute('aria-hidden', 'true');
+  lockup.append(lockupWord);
+  heading.append(lockup, title);
   const close = button('×', () => setOpen(false, true), 'close');
   close.setAttribute('aria-label', 'Close MedEvade');
   header.append(heading, close);
@@ -135,7 +166,21 @@
   donationProfile.target = '_blank';
   donationProfile.rel = 'noopener noreferrer';
   donation.append('Support MedEvade with a Xanax gift to ', donationProfile, '.');
-  panel.append(header, panelBody, feedback, donation);
+  // Theme: Clause (the original look) unless the player picked another one.
+  const themeKey = 'ttt.medevade.theme.v1';
+  const themes = { clause: 'Clause (default)', ttt: 'TTT', light: 'Light' };
+  const themeRow = element('label', '', 'theme');
+  const themeSelect = element('select');
+  for (const [value, label] of Object.entries(themes)) themeSelect.append(new Option(label, value));
+  const savedTheme = read(themeKey);
+  themeSelect.value = Object.hasOwn(themes, savedTheme) ? savedTheme : 'clause';
+  host.dataset.theme = themeSelect.value;
+  themeSelect.addEventListener('change', () => {
+    host.dataset.theme = themeSelect.value;
+    write(themeKey, themeSelect.value);
+  });
+  themeRow.append('Theme', themeSelect);
+  panel.append(header, panelBody, feedback, themeRow, donation);
   shadow.append(styles, dock, panel);
   document.head.append(nativeStyle);
   document.body.append(host);

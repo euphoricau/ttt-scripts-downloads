@@ -1,0 +1,834 @@
+// ==UserScript==
+// @name         TTT Hub
+// @namespace    https://torn.euphoric.live/
+// @version      0.2.0
+// @description  One TTT button for your TTT scripts: open them, find new ones, and see TTT service notices.
+// @author       EuphoricAU
+// @match        https://www.torn.com/*
+// @match        https://torn.com/*
+// @updateURL     https://euphoricau.github.io/ttt-scripts-downloads/scripts/ttt-hub.meta.js
+// @downloadURL   https://euphoricau.github.io/ttt-scripts-downloads/scripts/ttt-hub.user.js
+// @run-at       document-start
+// @noframes
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_addValueChangeListener
+// @grant        GM_xmlhttpRequest
+// @grant        GM_notification
+// @connect      euphoricau.github.io
+// @connect      127.0.0.1
+// ==/UserScript==
+
+/*
+ * Guide: README-hub.md. The hub never downloads or runs other scripts. TTT scripts that are
+ * installed on their own announce themselves to it with page events (the "hub protocol" below),
+ * and it lists the rest of the catalogue with links to their normal install pages.
+ *
+ * Hub protocol v1. Every event is dispatched on `document`, and its detail is a JSON string.
+ *   hub    -> scripts  ttt-hub:ready       { protocol, version }       sent when the hub starts
+ *   script -> hub      ttt-hub:register    { id, name, version, icon, actions: [{ id, label }] }
+ *   hub    -> script   ttt-hub:registered  { id, ownButton }           also sent when ownButton changes
+ *   hub    -> script   ttt-hub:action      { id, action }              the user pressed an action
+ *   script -> hub      ttt-hub:badge       { id, count }               count shown on the hub button
+ *   script -> hub      ttt-hub:hide-here   {}                          hide the hub on this page
+ * The hub sets <html data-ttt-hub="1"> at document-start, before scripts at document-idle run.
+ */
+
+(() => {
+  'use strict';
+
+  if (window.top !== window.self || window.__tttHub) return;
+  window.__tttHub = true;
+
+  // ---- Config ----
+  const VERSION = '0.2.0';
+  const PROTOCOL = 1;
+  const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
+  const DASHBOARD_URL = 'https://torn.euphoric.live/';
+  const DONATE_URL = 'https://www.torn.com/profiles.php?XID=4527535';
+  const SELF_ID = 'ttt-hub';
+  const SETTINGS_KEY = 'ttt.hub.settings.v1';
+  const NOTICE_STATE_KEY = 'ttt.hub.noticeState.v1';
+  const NOTICE_CACHE_KEY = 'ttt.hub.notices.v1';
+  const CATALOGUE_CACHE_KEY = 'ttt.hub.catalogue.v1';
+  const NOTICE_REFRESH = 10 * 60 * 1000;
+  const CATALOGUE_REFRESH = 60 * 60 * 1000;
+  const BUTTON = 48;
+  const MARGIN = 8;
+  const IS_PDA = Boolean(window.flutter_inappwebview) || /TornPDA/i.test(navigator.userAgent);
+
+  // ---- TTT brand kit (canonical copy and rules: README-branding.md) ----
+  // The TTT symbol, traced from branding/ttt-logo-reference.webp. It always sits on the brand's
+  // near-black tile, so it looks the same in every theme.
+  const TTT_MARK = '<svg class="ttt-mark" viewBox="0 0 1080 550" aria-hidden="true" focusable="false"><path fill="#DBC2F7" d="M0 0H446V142H296V549H149V142H0ZM635 0H1080V142H931V549H784V142H635Z"/><path fill="#941CF1" fill-rule="evenodd" d="M448 0H633V398H782V549H299V398H448ZM467 19V417H318V530H763V417H614V19Z"/></svg>';
+  const THEMES = { clause: 'Clause', ttt: 'TTT', light: 'Light' };
+  const DEFAULT_THEME = 'clause';
+
+  // The catalogue and notices come from wherever this copy was installed from: localhost while
+  // developing, GitHub Pages for releases.
+  const BASE_URL = (() => {
+    try {
+      const match = /^(https?:\/\/[^?#]+)\/scripts\/[^/?#]+\.user\.js/.exec(GM_info.script.downloadURL || '');
+      if (match) return match[1];
+    } catch (_) { /* GM_info missing (Torn PDA) */ }
+    return PAGES_URL;
+  })();
+
+  const DEFAULTS = {
+    dock: 'right', // 'left' | 'right' | 'float'
+    edgeY: 0.62, // centre of the button as a fraction of the window height
+    floatX: 0.9,
+    floatY: 0.62,
+    desktopAlerts: false,
+    ownButtons: {}, // script id -> true to keep that script's own button as well
+    theme: DEFAULT_THEME, // no saved theme means Clause, the original look
+  };
+
+  // ---- Storage (GM storage, falling back to localStorage where it is missing) ----
+  const hasGM = typeof GM_getValue === 'function' && typeof GM_setValue === 'function';
+  function load(key, fallback) {
+    try {
+      if (hasGM) return GM_getValue(key, fallback);
+      const raw = localStorage.getItem(key);
+      return raw === null ? fallback : JSON.parse(raw);
+    } catch (_) { return fallback; }
+  }
+  function save(key, value) {
+    try {
+      if (hasGM) GM_setValue(key, value);
+      else localStorage.setItem(key, JSON.stringify(value));
+    } catch (error) { console.warn('[TTT Hub] Could not save.', error); }
+  }
+  function onRemoteChange(key, callback) {
+    if (typeof GM_addValueChangeListener !== 'function') return;
+    GM_addValueChangeListener(key, (_name, _old, _new, remote) => { if (remote) callback(); });
+  }
+
+  function loadSettings() {
+    const saved = load(SETTINGS_KEY, {}) || {};
+    const fraction = (value, fallback) => (Number.isFinite(value) && value >= 0 && value <= 1 ? value : fallback);
+    return {
+      dock: ['left', 'right', 'float'].includes(saved.dock) ? saved.dock : DEFAULTS.dock,
+      edgeY: fraction(saved.edgeY, DEFAULTS.edgeY),
+      floatX: fraction(saved.floatX, DEFAULTS.floatX),
+      floatY: fraction(saved.floatY, DEFAULTS.floatY),
+      desktopAlerts: saved.desktopAlerts === true,
+      ownButtons: saved.ownButtons && typeof saved.ownButtons === 'object' ? { ...saved.ownButtons } : {},
+      theme: Object.hasOwn(THEMES, saved.theme) ? saved.theme : DEFAULT_THEME,
+    };
+  }
+  let settings = loadSettings();
+  const saveSettings = () => save(SETTINGS_KEY, settings);
+
+  // ---- Small helpers ----
+  const clamp = (value, min, max) => Math.min(Math.max(value, min), Math.max(min, max));
+  function el(tag, attrs = {}, ...children) {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(attrs)) {
+      if (value === undefined || value === null || value === false) continue;
+      if (key === 'class') node.className = value;
+      else if (key === 'text') node.textContent = value;
+      else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+      else node.setAttribute(key, value === true ? '' : String(value));
+    }
+    for (const child of children.flat()) if (child !== null && child !== undefined && child !== false) node.append(child);
+    return node;
+  }
+  const parseDetail = (detail) => { try { return typeof detail === 'string' ? JSON.parse(detail) : null; } catch (_) { return null; } };
+  const send = (type, detail) => document.dispatchEvent(new CustomEvent(type, { detail: JSON.stringify(detail) }));
+  const cleanText = (value, max) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
+  const validId = (id) => typeof id === 'string' && /^[a-z0-9][a-z0-9-]{0,47}$/.test(id);
+  const httpsUrl = (value) => { try { const url = new URL(value); return url.protocol === 'https:' || BASE_URL.startsWith('http://127.0.0.1') ? url.href : ''; } catch (_) { return ''; } };
+  function newerVersion(a, b) {
+    const pa = String(a).split('.').map(Number), pb = String(b).split('.').map(Number);
+    for (let i = 0; i < 3; i += 1) if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0);
+    return false;
+  }
+  function request(url) {
+    return new Promise((resolve, reject) => {
+      if (typeof GM_xmlhttpRequest === 'function') {
+        GM_xmlhttpRequest({
+          method: 'GET', url, timeout: 15000, headers: { 'Cache-Control': 'no-cache' },
+          onload: (response) => {
+            if (response.status < 200 || response.status >= 300) { reject(new Error(`HTTP ${response.status}`)); return; }
+            try { resolve(JSON.parse(response.responseText)); } catch (error) { reject(error); }
+          },
+          onerror: () => reject(new Error('Network error')),
+          ontimeout: () => reject(new Error('Timed out')),
+        });
+        return;
+      }
+      fetch(url, { cache: 'no-store' }).then((response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return response.json();
+      }).then(resolve, reject);
+    });
+  }
+
+  // Script icons arrive from page events, so only plain SVG shapes are kept.
+  function iconNode(icon, name) {
+    if (typeof icon === 'string' && /^\s*<svg[\s>]/i.test(icon) && icon.length < 8000) {
+      // Without xmlns the parser doesn't treat the markup as SVG.
+      const markup = /^\s*<svg[^>]*\sxmlns=/i.test(icon) ? icon : icon.replace(/<svg/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+      const doc = new DOMParser().parseFromString(markup, 'image/svg+xml');
+      const svg = doc.documentElement;
+      if (svg && svg.nodeName.toLowerCase() === 'svg' && !doc.querySelector('parsererror')
+        && !svg.querySelector('script, foreignObject, a, use, image, iframe, style, animate, set')) {
+        for (const node of [svg, ...svg.querySelectorAll('*')]) {
+          for (const attr of [...node.attributes]) {
+            if (/^on/i.test(attr.name) || /href$/i.test(attr.name) || /javascript:|url\(/i.test(attr.value)) node.removeAttribute(attr.name);
+          }
+        }
+        svg.setAttribute('aria-hidden', 'true');
+        return document.importNode(svg, true);
+      }
+    }
+    const text = typeof icon === 'string' && icon && !icon.includes('<') ? [...icon].slice(0, 2).join('') : cleanText(name, 2).toUpperCase();
+    return el('span', { class: 'glyph', text });
+  }
+
+  // ---- Registered scripts ----
+  const scripts = new Map();
+  let hiddenHere = false;
+  const ownButton = (id) => settings.ownButtons[id] === true;
+
+  document.addEventListener('ttt-hub:register', (event) => {
+    const data = parseDetail(event.detail);
+    if (!data || !validId(data.id) || data.id === SELF_ID) return;
+    const actions = (Array.isArray(data.actions) ? data.actions : [])
+      .filter((action) => action && validId(action.id))
+      .slice(0, 4)
+      .map((action) => ({ id: action.id, label: cleanText(action.label || action.id, 30) }));
+    scripts.set(data.id, {
+      id: data.id,
+      name: cleanText(data.name || data.id, 60),
+      version: cleanText(data.version, 20),
+      icon: data.icon,
+      actions,
+      badge: scripts.get(data.id)?.badge || 0,
+    });
+    send('ttt-hub:registered', { id: data.id, ownButton: ownButton(data.id) });
+    scheduleRender();
+  });
+  document.addEventListener('ttt-hub:badge', (event) => {
+    const data = parseDetail(event.detail);
+    const script = data && scripts.get(data.id);
+    if (!script) return;
+    script.badge = clamp(Math.floor(Number(data.count) || 0), 0, 9999);
+    scheduleRender();
+  });
+  document.addEventListener('ttt-hub:hide-here', () => { hiddenHere = true; scheduleRender(); });
+
+  // At document-start the <html> element can still be missing.
+  function announce() {
+    document.documentElement.dataset.tttHub = String(PROTOCOL);
+    send('ttt-hub:ready', { protocol: PROTOCOL, version: VERSION });
+  }
+  if (document.documentElement) announce();
+  else {
+    new MutationObserver((_records, observer) => {
+      if (!document.documentElement) return;
+      observer.disconnect();
+      announce();
+    }).observe(document, { childList: true });
+  }
+
+  // ---- Catalogue (scripts available to install) ----
+  let catalogue = { state: 'loading', scripts: [] };
+  function cleanCatalogue(data) {
+    const list = Array.isArray(data?.scripts) ? data.scripts : [];
+    return list.filter((item) => item && validId(item.id) && httpsUrl(item.install)).map((item) => ({
+      id: item.id,
+      name: cleanText(item.name || item.id, 60),
+      description: cleanText(item.description, 200),
+      version: cleanText(item.version, 20),
+      tags: Array.isArray(item.tags) ? item.tags.filter((tag) => typeof tag === 'string').slice(0, 6) : [],
+      install: httpsUrl(item.install),
+    }));
+  }
+  async function refreshCatalogue(force = false) {
+    const cached = load(CATALOGUE_CACHE_KEY, null);
+    const fresh = cached && cached.base === BASE_URL && Date.now() - cached.t < CATALOGUE_REFRESH;
+    if (cached?.base === BASE_URL) catalogue = { state: 'ready', scripts: cleanCatalogue(cached.data) };
+    if (fresh && !force) { scheduleRender(); return; }
+    try {
+      const data = await request(`${BASE_URL}/catalogue.json`);
+      save(CATALOGUE_CACHE_KEY, { t: Date.now(), base: BASE_URL, data });
+      catalogue = { state: 'ready', scripts: cleanCatalogue(data) };
+    } catch (error) {
+      console.warn('[TTT Hub] Could not load the script catalogue.', error);
+      if (catalogue.state !== 'ready') catalogue = { state: 'error', scripts: [] };
+    }
+    scheduleRender();
+  }
+
+  // ---- Notices from TTT services ----
+  const LEVELS = ['info', 'warning', 'critical'];
+  let notices = [];
+  let noticeState = loadNoticeState();
+  function loadNoticeState() {
+    const raw = load(NOTICE_STATE_KEY, {}) || {};
+    const map = (value) => (value && typeof value === 'object' ? { ...value } : {});
+    return { read: map(raw.read), dismissed: map(raw.dismissed), alerted: map(raw.alerted) };
+  }
+  function cleanNotices(data) {
+    const list = Array.isArray(data?.notices) ? data.notices : [];
+    const now = Date.now();
+    return list.filter((item) => item && typeof item.id === 'string' && item.id && item.title).map((item) => ({
+      id: cleanText(item.id, 80),
+      title: cleanText(item.title, 120),
+      body: String(item.body ?? '').trim().slice(0, 1200),
+      level: LEVELS.includes(item.level) ? item.level : 'info',
+      posted: Date.parse(item.posted) || 0,
+      expires: Date.parse(item.expires) || 0,
+      url: httpsUrl(item.url),
+    })).filter((item) => !item.expires || item.expires > now)
+      .sort((a, b) => b.posted - a.posted);
+  }
+  const visibleNotices = () => notices.filter((notice) => !noticeState.dismissed[notice.id]);
+  const unreadNotices = () => visibleNotices().filter((notice) => !noticeState.read[notice.id]);
+  function saveNoticeState() {
+    // Forget notices that have left the feed so the state doesn't grow forever.
+    const live = new Set(notices.map((notice) => notice.id));
+    for (const group of Object.values(noticeState)) for (const id of Object.keys(group)) if (!live.has(id)) delete group[id];
+    save(NOTICE_STATE_KEY, noticeState);
+  }
+  function markRead(ids) {
+    let changed = false;
+    for (const id of ids) if (!noticeState.read[id]) { noticeState.read[id] = Date.now(); changed = true; }
+    if (changed) { saveNoticeState(); scheduleRender(); }
+  }
+  function alertNewNotices() {
+    const fresh = unreadNotices().filter((notice) => !noticeState.alerted[notice.id]);
+    if (!fresh.length) return;
+    for (const notice of fresh) noticeState.alerted[notice.id] = Date.now();
+    saveNoticeState();
+    pulse = true;
+    if (!settings.desktopAlerts || typeof GM_notification !== 'function') return;
+    const title = fresh.length === 1 ? `TTT: ${fresh[0].title}` : `TTT: ${fresh.length} new notices`;
+    const text = fresh.length === 1 ? (fresh[0].body || 'Open TTT Hub to read it.') : fresh.map((notice) => notice.title).join('\n');
+    GM_notification({ title, text, silent: false, onclick: () => { window.focus(); openPanel('notices'); } });
+  }
+  async function refreshNotices(force = false) {
+    const cached = load(NOTICE_CACHE_KEY, null);
+    if (cached?.base === BASE_URL) notices = cleanNotices(cached.data);
+    // One tab fetches for all of them: the others pick up the shared cache.
+    if (!force && cached?.base === BASE_URL && Date.now() - cached.t < NOTICE_REFRESH) {
+      alertNewNotices();
+      scheduleRender();
+      return;
+    }
+    try {
+      const data = await request(`${BASE_URL}/notices.json`);
+      save(NOTICE_CACHE_KEY, { t: Date.now(), base: BASE_URL, data });
+      notices = cleanNotices(data);
+      saveNoticeState();
+    } catch (error) {
+      console.warn('[TTT Hub] Could not load notices.', error);
+    }
+    alertNewNotices();
+    scheduleRender();
+  }
+
+  // ---- UI ----
+  let host = null;
+  let hub = null; // the themed wrapper inside the shadow root
+  let root = null;
+  let button = null;
+  let panel = null;
+  let panelTab = null; // null when closed, else 'scripts' | 'notices' | 'settings'
+  let pulse = false;
+  let lastBadge = 0;
+  let renderQueued = false;
+
+  // Theme colours live on .hub inside the shadow root, so they never reach Torn's own page.
+  // Clause is the original look and the default; its values are the ones the hub always had.
+  const STYLES = `
+    :host { all: initial; }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    .hub {
+      --bg: #080b10; --surface: #11161e; --raised: #1d2530; --line: #29323e; --line-strong: #344151;
+      --text: #f4f7fb; --muted: #a8b5c3; --faint: #748292; --footer-link: #a9b6c4; --tag-text: #b7c9dc;
+      --accent: #ff6d71; --accent-hover: #ff8b8e; --on-accent: #1b0a0c; --link: #98ccff; --focus: #98ccff;
+      --info: #98ccff; --warning: #ffd487; --critical: #ff3b3b; --on-critical: #fff;
+      --beta-bg: #392912; --beta-line: #795b2b; --beta-text: #ffd487;
+      --pulse: rgba(255,109,113,.7); --pulse-end: rgba(255,109,113,0); --shadow: rgba(0,0,0,.55);
+      position: fixed; inset: 0 auto auto 0; z-index: 2147480001; font: 13px/1.45 Inter, system-ui, sans-serif; color: var(--text);
+    }
+    .hub[data-theme="ttt"] {
+      --bg: #101118; --surface: #191a26; --raised: #25263a; --line: #2f3047; --line-strong: #4a4b6e;
+      --text: #f3ecfd; --muted: #bdb1d1; --faint: #a397b9; --footer-link: #dbc2f7; --tag-text: #d2c3e8;
+      --accent: #941cf1; --accent-hover: #a63ff5; --on-accent: #fff; --link: #dbc2f7; --focus: #dbc2f7;
+      --info: #b98af5; --warning: #f5c96b; --critical: #ff5d73; --on-critical: #101118;
+      --beta-bg: #3a2b12; --beta-line: #8a6a2e; --beta-text: #f5c96b;
+      --pulse: rgba(148,28,241,.75); --pulse-end: rgba(148,28,241,0); --shadow: rgba(0,0,0,.6);
+    }
+    .hub[data-theme="light"] {
+      --bg: #ffffff; --surface: #f5f2fa; --raised: #ebe5f5; --line: #d9d0e8; --line-strong: #a89cc0;
+      --text: #16131f; --muted: #514963; --faint: #5f5772; --footer-link: #3a3250; --tag-text: #3a3250;
+      --accent: #7b14c9; --accent-hover: #6610aa; --on-accent: #fff; --link: #5a0fa0; --focus: #7b14c9;
+      --info: #5a0fa0; --warning: #a35f00; --critical: #b4232c; --on-critical: #fff;
+      --beta-bg: #fff1d6; --beta-line: #c98f2a; --beta-text: #5c3b00;
+      --pulse: rgba(123,20,201,.6); --pulse-end: rgba(123,20,201,0); --shadow: rgba(22,19,31,.25);
+    }
+    .btn {
+      position: fixed; width: ${BUTTON}px; height: ${BUTTON}px; padding: 5px 0 4px; display: grid; place-items: center; align-content: center; gap: 3px;
+      border: 1px solid var(--line-strong); border-radius: 12px; background: #101118; color: #dbc2f7; cursor: pointer;
+      box-shadow: 0 8px 22px rgba(0,0,0,.45); touch-action: none; user-select: none; -webkit-user-select: none;
+      transition: transform .12s ease, border-color .12s ease;
+    }
+    .btn:hover { border-color: var(--accent); }
+    .btn:focus-visible, button:focus-visible, a:focus-visible, input:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+    .btn.left { border-radius: 0 12px 12px 0; border-left: 0; }
+    .btn.right { border-radius: 12px 0 0 12px; border-right: 0; }
+    .btn.dragging { cursor: grabbing; transform: scale(1.06); transition: none; }
+    .btn .ttt-mark { width: 36px; height: auto; pointer-events: none; }
+    .btn .word { font: 800 8px/1 Inter, system-ui, sans-serif; letter-spacing: .2em; margin-right: -.2em; pointer-events: none; }
+    .btn .count {
+      position: absolute; top: -6px; right: -6px; min-width: 20px; height: 20px; padding: 0 5px; border-radius: 999px;
+      display: grid; place-items: center; background: var(--accent); color: var(--on-accent); font-size: 11px; font-weight: 800;
+      box-shadow: 0 0 0 2px #101118;
+    }
+    .btn.right .count { right: auto; left: -6px; }
+    .btn .count.critical { background: var(--critical); color: var(--on-critical); }
+    .btn.pulse { animation: pulse 1s ease-out 3; }
+    @keyframes pulse { 0% { box-shadow: 0 0 0 0 var(--pulse); } 100% { box-shadow: 0 0 0 14px var(--pulse-end); } }
+
+    .panel {
+      position: fixed; width: 340px; max-height: 520px; display: flex; flex-direction: column; overflow: hidden;
+      border: 1px solid var(--line); border-radius: 14px; background: var(--bg); box-shadow: 0 16px 40px var(--shadow);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; padding: 8px 10px; background: #101118; border-bottom: 1px solid var(--line); }
+    .lockup { display: grid; justify-items: center; gap: 5px; color: #dbc2f7; }
+    .lockup .ttt-mark { width: 58px; height: auto; }
+    .lockup .word { font: 800 9px/1 Inter, system-ui, sans-serif; letter-spacing: .24em; margin-right: -.24em; white-space: nowrap; }
+    .brand .tagline { flex: 1; min-width: 0; color: #bdb1d1; font-size: 11px; text-align: right; }
+    .tabs { display: flex; gap: 2px; padding: 6px; border-bottom: 1px solid var(--line); background: var(--surface); }
+    .tab {
+      flex: 1; min-height: 34px; border: 0; border-radius: 8px; background: none; color: var(--muted);
+      font: inherit; font-weight: 650; cursor: pointer;
+    }
+    .tab[aria-selected="true"] { background: var(--raised); color: var(--text); }
+    .tab .n { display: inline-block; min-width: 18px; margin-left: 4px; padding: 0 5px; border-radius: 999px; background: var(--accent); color: var(--on-accent); font-size: 11px; }
+    .body { overflow-y: auto; padding: 10px 12px 12px; }
+    h3 { margin: 12px 0 6px; color: var(--muted); font-size: 11px; font-weight: 750; letter-spacing: .06em; text-transform: uppercase; }
+    h3:first-child { margin-top: 2px; }
+    .muted { color: var(--muted); }
+    .small { font-size: 12px; }
+    p { margin: 4px 0; }
+    a { color: var(--link); text-underline-offset: .2em; }
+    .row { display: flex; align-items: center; gap: 10px; padding: 8px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+    .row + .row { margin-top: 6px; }
+    .icon { flex: 0 0 32px; width: 32px; height: 32px; display: grid; place-items: center; border-radius: 8px; background: var(--raised); color: var(--text); }
+    .icon svg { width: 20px; height: 20px; fill: currentColor; }
+    .icon.brand-tile { background: #101118; }
+    .icon.brand-tile .ttt-mark { width: 26px; height: auto; }
+    .glyph { font-size: 14px; font-weight: 800; }
+    .info { flex: 1; min-width: 0; }
+    .name { font-weight: 700; overflow-wrap: anywhere; }
+    .meta { color: var(--muted); font-size: 11px; }
+    .desc { color: var(--muted); font-size: 12px; }
+    .actions { display: flex; flex-wrap: wrap; gap: 4px; justify-content: flex-end; }
+    .row.connected { flex-wrap: wrap; }
+    .row.connected .actions { flex-basis: 100%; justify-content: flex-start; padding-left: 42px; }
+    .act {
+      min-height: 30px; padding: 0 10px; display: inline-flex; align-items: center; border: 1px solid var(--line-strong); border-radius: 8px;
+      background: var(--raised); color: var(--text); font: inherit; font-size: 12px; font-weight: 650; text-decoration: none; cursor: pointer; white-space: nowrap;
+    }
+    .act:hover { border-color: var(--link); }
+    .act.primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
+    .act.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+    .badge { display: inline-block; min-width: 18px; padding: 0 5px; border-radius: 999px; background: var(--accent); color: var(--on-accent); font-size: 11px; font-weight: 800; text-align: center; }
+    .tag { display: inline-block; margin: 3px 3px 0 0; padding: 0 6px; border: 1px solid var(--line-strong); border-radius: 999px; color: var(--tag-text); font-size: 10px; }
+    .tag.beta { border-color: var(--beta-line); background: var(--beta-bg); color: var(--beta-text); font-weight: 750; }
+    .notice { padding: 10px; border: 1px solid var(--line); border-left: 4px solid var(--info); border-radius: 10px; background: var(--surface); }
+    .notice + .notice { margin-top: 6px; }
+    .notice.warning { border-left-color: var(--warning); }
+    .notice.critical { border-left-color: var(--critical); }
+    .notice.read { opacity: .7; }
+    /* The new themes keep read notices at full contrast; Clause keeps its original fade. */
+    .hub:not([data-theme="clause"]) .notice.read { opacity: 1; border-left-style: dashed; }
+    .notice .head { display: flex; align-items: baseline; gap: 8px; }
+    .notice .title { flex: 1; font-weight: 750; }
+    .notice .level { font-size: 10px; font-weight: 800; letter-spacing: .06em; text-transform: uppercase; }
+    .notice.warning .level { color: var(--warning); }
+    .notice.critical .level { color: var(--critical); }
+    .notice .text { white-space: pre-line; margin-top: 4px; }
+    .x { border: 0; background: none; color: var(--muted); font: inherit; font-size: 16px; line-height: 1; cursor: pointer; padding: 2px 4px; }
+    .x:hover { color: var(--text); }
+    .choice { display: flex; align-items: center; gap: 8px; min-height: 32px; cursor: pointer; }
+    .choice input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+    .swatch { width: 18px; height: 18px; border-radius: 5px; border: 1px solid var(--line-strong); flex: 0 0 auto; }
+    .footer { margin-top: 14px; color: var(--faint); font-size: .76rem; line-height: 1.5; }
+    .footer a { color: var(--footer-link); font-weight: 700; }
+  `;
+
+  function buildUI() {
+    if (host?.isConnected) return;
+    if (!document.body) return;
+    host = el('div', { id: 'ttt-hub-host' });
+    root = host.attachShadow({ mode: 'closed' });
+    const style = el('style', { text: STYLES });
+    button = el('button', { class: 'btn', type: 'button', 'aria-haspopup': 'dialog' });
+    button.innerHTML = TTT_MARK;
+    button.append(el('span', { class: 'word', 'aria-hidden': 'true', text: 'HUB' }));
+    panel = el('div', { class: 'panel', role: 'dialog', 'aria-label': 'TTT Hub', hidden: true });
+    hub = el('div', { class: 'hub' }, button, panel);
+    root.append(style, hub);
+    document.body.append(host);
+    wireButton();
+    render();
+  }
+
+  // Dragging moves the button; a press without movement opens the panel. In edge mode the button
+  // snaps to the nearer side when released.
+  function wireButton() {
+    let start = null;
+    let dragged = false;
+    let suppressClick = false;
+    button.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0) return;
+      const rect = button.getBoundingClientRect();
+      start = { x: event.clientX, y: event.clientY, left: rect.left, top: rect.top, id: event.pointerId };
+      dragged = false;
+      // Capture now so a quick drag that leaves the button still moves it.
+      try { button.setPointerCapture(event.pointerId); } catch (_) { /* pointer already gone */ }
+    });
+    button.addEventListener('pointermove', (event) => {
+      if (!start || event.pointerId !== start.id) return;
+      const dx = event.clientX - start.x, dy = event.clientY - start.y;
+      if (!dragged && Math.hypot(dx, dy) < 6) return;
+      if (!dragged) {
+        dragged = true;
+        button.classList.add('dragging');
+        closePanel();
+      }
+      const { width, height } = viewport();
+      button.style.left = `${clamp(start.left + dx, 0, width - BUTTON)}px`;
+      button.style.top = `${clamp(start.top + dy, 0, height - BUTTON)}px`;
+    });
+    const finish = (event) => {
+      if (!start || event.pointerId !== start.id) return;
+      start = null;
+      if (!dragged) return;
+      dragged = false;
+      // The click that ends a drag comes straight after this; ignore only that one.
+      suppressClick = true;
+      setTimeout(() => { suppressClick = false; }, 0);
+      button.classList.remove('dragging');
+      const rect = button.getBoundingClientRect();
+      const { width, height } = viewport();
+      const cx = (rect.left + BUTTON / 2) / width, cy = (rect.top + BUTTON / 2) / height;
+      if (settings.dock === 'float') { settings.floatX = clamp(cx, 0, 1); settings.floatY = clamp(cy, 0, 1); } else {
+        settings.dock = cx < 0.5 ? 'left' : 'right';
+        settings.edgeY = clamp(cy, 0, 1);
+      }
+      saveSettings();
+      render();
+    };
+    button.addEventListener('pointerup', finish);
+    button.addEventListener('pointercancel', finish);
+    button.addEventListener('click', (event) => {
+      if (suppressClick) { suppressClick = false; event.preventDefault(); return; }
+      if (panelTab) closePanel(); else openPanel(unreadNotices().length ? 'notices' : 'scripts');
+    });
+  }
+
+  function viewport() {
+    return { width: document.documentElement.clientWidth || window.innerWidth, height: window.innerHeight };
+  }
+
+  function placeButton() {
+    const { width, height } = viewport();
+    let left, top;
+    if (settings.dock === 'float') {
+      left = settings.floatX * width - BUTTON / 2;
+      top = settings.floatY * height - BUTTON / 2;
+    } else {
+      left = settings.dock === 'left' ? 0 : width - BUTTON;
+      top = settings.edgeY * height - BUTTON / 2;
+    }
+    left = clamp(left, settings.dock === 'float' ? MARGIN : 0, width - BUTTON - (settings.dock === 'float' ? MARGIN : 0));
+    top = clamp(top, MARGIN, height - BUTTON - MARGIN);
+    button.style.left = `${left}px`;
+    button.style.top = `${top}px`;
+    button.classList.toggle('left', settings.dock === 'left');
+    button.classList.toggle('right', settings.dock === 'right');
+    return { left, top, width, height };
+  }
+
+  // The panel opens beside the button, towards the middle of the window. On narrow screens it
+  // spans the width and sits above or below the button.
+  function placePanel(spot) {
+    if (panel.hidden) return;
+    const { left, top, width, height } = spot;
+    const panelWidth = Math.min(340, width - MARGIN * 2);
+    panel.style.width = `${panelWidth}px`;
+    panel.style.maxHeight = `${Math.min(520, height - MARGIN * 2)}px`;
+    const panelHeight = panel.getBoundingClientRect().height;
+    let x, y;
+    if (width - BUTTON - MARGIN * 3 >= panelWidth) {
+      x = left + BUTTON / 2 < width / 2 ? left + BUTTON + MARGIN : left - panelWidth - MARGIN;
+      y = top + BUTTON / 2 - panelHeight / 2;
+    } else {
+      x = MARGIN;
+      y = top + BUTTON + MARGIN + panelHeight <= height - MARGIN ? top + BUTTON + MARGIN : top - panelHeight - MARGIN;
+    }
+    panel.style.left = `${clamp(x, MARGIN, width - panelWidth - MARGIN)}px`;
+    panel.style.top = `${clamp(y, MARGIN, height - panelHeight - MARGIN)}px`;
+  }
+
+  function openPanel(tab) {
+    panelTab = tab;
+    render();
+    panel.querySelector('[aria-selected="true"]')?.focus();
+  }
+  function closePanel() {
+    if (!panelTab) return;
+    panelTab = null;
+    render();
+  }
+
+  function scheduleRender() {
+    if (renderQueued) return;
+    renderQueued = true;
+    requestAnimationFrame(() => { renderQueued = false; render(); });
+  }
+
+  function render() {
+    if (!button) return;
+    host.style.display = hiddenHere ? 'none' : '';
+    if (hiddenHere) return;
+
+    const unread = unreadNotices();
+    const scriptBadges = [...scripts.values()].reduce((sum, script) => sum + script.badge, 0);
+    const total = unread.length + scriptBadges;
+    hub.dataset.theme = settings.theme;
+    button.querySelector('.count')?.remove();
+    if (total) {
+      const critical = unread.some((notice) => notice.level === 'critical');
+      button.append(el('span', { class: `count${critical ? ' critical' : ''}`, 'aria-hidden': 'true', text: total > 99 ? '99+' : String(total) }));
+    }
+    button.setAttribute('aria-label', `TTT Hub${total ? `, ${total} new` : ''}`);
+    button.setAttribute('aria-expanded', String(Boolean(panelTab)));
+    button.title = 'TTT Hub (drag to move)';
+    if (pulse || total > lastBadge) {
+      button.classList.remove('pulse');
+      void button.offsetWidth; // restart the animation
+      button.classList.add('pulse');
+    }
+    pulse = false;
+    lastBadge = total;
+
+    const spot = placeButton();
+    panel.hidden = !panelTab;
+    if (panelTab) {
+      if (panelTab === 'notices') markRead(unread.map((notice) => notice.id));
+      panel.replaceChildren(renderBrand(), renderTabs(), el('div', { class: 'body' }, ...renderBody()));
+      placePanel(spot);
+    }
+  }
+
+  // The TTT symbol with the surface name in capitals beneath it, as in the reference logo.
+  function lockup(word) {
+    const node = el('div', { class: 'lockup', role: 'img', 'aria-label': word });
+    node.innerHTML = TTT_MARK;
+    node.append(el('span', { class: 'word', 'aria-hidden': 'true', text: word.toUpperCase() }));
+    return node;
+  }
+
+  function renderBrand() {
+    return el('div', { class: 'brand' }, lockup('TTT Hub'), el('span', { class: 'tagline', text: 'That Torn Tool' }));
+  }
+
+  function renderTabs() {
+    const unread = unreadNotices().length;
+    const tab = (id, label, count) => el('button', {
+      class: 'tab', type: 'button', role: 'tab', 'aria-selected': String(panelTab === id),
+      onclick: () => openPanel(id),
+    }, label, count ? el('span', { class: 'n', text: String(count) }) : null);
+    return el('div', { class: 'tabs', role: 'tablist' },
+      tab('scripts', 'Scripts'), tab('notices', 'Notices', unread), tab('settings', 'Settings'));
+  }
+
+  function renderBody() {
+    if (panelTab === 'notices') return renderNotices();
+    if (panelTab === 'settings') return renderSettings();
+    return renderScripts();
+  }
+
+  function tagNodes(tags) {
+    const labels = { tampermonkey: 'Tampermonkey', pda: 'Torn PDA', beta: 'Beta' };
+    return tags.filter((tag) => labels[tag]).map((tag) => el('span', { class: `tag ${tag}`, text: labels[tag] }));
+  }
+
+  function renderScripts() {
+    const byId = new Map(catalogue.scripts.map((item) => [item.id, item]));
+    const installed = [...scripts.values()].sort((a, b) => a.name.localeCompare(b.name));
+    const more = catalogue.scripts.filter((item) => item.id !== SELF_ID && !scripts.has(item.id));
+    const hubRelease = byId.get(SELF_ID);
+    const nodes = [];
+
+    nodes.push(el('div', { class: 'row' },
+      (() => { const icon = el('div', { class: 'icon brand-tile' }); icon.innerHTML = TTT_MARK; return icon; })(),
+      el('div', { class: 'info' }, el('div', { class: 'name', text: 'That Torn Tool' }), el('div', { class: 'desc', text: 'The TTT web dashboard' })),
+      el('div', { class: 'actions' }, el('a', { class: 'act', href: DASHBOARD_URL, target: '_blank', rel: 'noopener', text: 'Open' }))));
+
+    if (hubRelease && newerVersion(hubRelease.version, VERSION)) {
+      nodes.push(el('div', { class: 'row' },
+        el('div', { class: 'info' }, el('div', { class: 'name', text: `TTT Hub ${hubRelease.version} is out` }), el('div', { class: 'meta', text: `You have ${VERSION}` })),
+        el('div', { class: 'actions' }, el('a', { class: 'act primary', href: hubRelease.install, target: '_blank', rel: 'noopener', text: 'Update' }))));
+    }
+
+    nodes.push(el('h3', { text: 'Your TTT scripts' }));
+    if (!installed.length) {
+      nodes.push(el('p', { class: 'muted small', text: 'None connected on this page yet. TTT scripts that work with the hub appear here once installed.' }));
+    }
+    for (const script of installed) {
+      const release = byId.get(script.id);
+      const update = release && script.version && newerVersion(release.version, script.version);
+      nodes.push(el('div', { class: 'row connected' },
+        el('div', { class: 'icon' }, iconNode(script.icon, script.name)),
+        el('div', { class: 'info' },
+          el('div', { class: 'name' }, script.name, script.badge ? ' ' : null, script.badge ? el('span', { class: 'badge', text: script.badge > 99 ? '99+' : String(script.badge) }) : null),
+          el('div', { class: 'meta', text: update ? `v${script.version} · v${release.version} available` : (script.version ? `v${script.version}` : '') })),
+        el('div', { class: 'actions' },
+          update ? el('a', { class: 'act primary', href: release.install, target: '_blank', rel: 'noopener', text: 'Update' }) : null,
+          script.actions.map((action) => el('button', {
+            class: 'act', type: 'button', text: action.label,
+            onclick: () => { closePanel(); send('ttt-hub:action', { id: script.id, action: action.id }); },
+          })))));
+    }
+
+    nodes.push(el('h3', { text: 'More TTT scripts' }));
+    if (catalogue.state === 'loading') nodes.push(el('p', { class: 'muted small', text: 'Loading…' }));
+    else if (catalogue.state === 'error') {
+      nodes.push(el('p', { class: 'muted small' }, 'Could not load the script list. ',
+        el('a', { href: `${BASE_URL}/`, target: '_blank', rel: 'noopener', text: 'Open the TTT Scripts page' })));
+    } else if (!more.length) nodes.push(el('p', { class: 'muted small', text: 'You have every TTT script.' }));
+    for (const item of more) {
+      const blocked = IS_PDA && !item.tags.includes('pda');
+      nodes.push(el('div', { class: 'row' },
+        el('div', { class: 'info' },
+          el('div', { class: 'name', text: item.name }),
+          el('div', { class: 'desc', text: item.description }),
+          el('div', {}, el('span', { class: 'meta', text: `v${item.version} ` }), tagNodes(item.tags))),
+        el('div', { class: 'actions' }, blocked
+          ? el('span', { class: 'meta', text: 'Not for Torn PDA' })
+          : el('a', { class: 'act primary', href: item.install, target: '_blank', rel: 'noopener', text: 'Install' }))));
+    }
+    if (catalogue.state === 'ready') {
+      nodes.push(el('p', { class: 'muted small' }, 'Install opens your script manager to confirm. Scripts installed before they supported the hub show under More until they update.'));
+    }
+    nodes.push(footer());
+    return nodes;
+  }
+
+  function renderNotices() {
+    const list = visibleNotices();
+    const nodes = [];
+    if (!list.length) nodes.push(el('p', { class: 'muted', text: 'No notices from TTT right now.' }));
+    for (const notice of list) {
+      const date = notice.posted ? new Date(notice.posted).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) : '';
+      nodes.push(el('div', { class: `notice ${notice.level}${noticeState.read[notice.id] ? ' read' : ''}` },
+        el('div', { class: 'head' },
+          el('span', { class: 'title', text: notice.title }),
+          notice.level !== 'info' ? el('span', { class: 'level', text: notice.level === 'critical' ? 'Urgent' : 'Warning' }) : null,
+          el('span', { class: 'meta', text: date }),
+          el('button', {
+            class: 'x', type: 'button', 'aria-label': `Dismiss ${notice.title}`, title: 'Dismiss', text: '×',
+            onclick: () => { noticeState.dismissed[notice.id] = Date.now(); saveNoticeState(); render(); },
+          })),
+        notice.body ? el('div', { class: 'text', text: notice.body }) : null,
+        notice.url ? el('p', {}, el('a', { href: notice.url, target: '_blank', rel: 'noopener', text: 'More details' })) : null));
+    }
+    nodes.push(footer());
+    return nodes;
+  }
+
+  function renderSettings() {
+    // The panel is rebuilt on every change, so put focus back on the option just chosen.
+    const refocus = (name) => panel.querySelector(`input[name="${name}"]:checked`)?.focus();
+    const radio = (value, label) => el('label', { class: 'choice' },
+      el('input', {
+        type: 'radio', name: 'dock', value, checked: settings.dock === value,
+        onchange: () => {
+          if (settings.dock !== 'float' && value === 'float') { settings.floatX = settings.dock === 'left' ? 0.06 : 0.94; settings.floatY = settings.edgeY; }
+          if (settings.dock === 'float' && value !== 'float') settings.edgeY = settings.floatY;
+          settings.dock = value;
+          saveSettings();
+          render();
+          refocus('dock');
+        },
+      }), label);
+    const swatches = { clause: ['#080b10', '#ff6d71'], ttt: ['#101118', '#941cf1'], light: ['#ffffff', '#7b14c9'] };
+    const themeChoice = (value) => el('label', { class: 'choice' },
+      el('input', {
+        type: 'radio', name: 'theme', value, checked: settings.theme === value,
+        onchange: () => { settings.theme = value; saveSettings(); render(); refocus('theme'); },
+      }),
+      el('span', { class: 'swatch', 'aria-hidden': 'true', style: `background: linear-gradient(135deg, ${swatches[value][0]} 50%, ${swatches[value][1]} 50%)` }),
+      value === DEFAULT_THEME ? `${THEMES[value]} (default)` : THEMES[value]);
+    const check = (checked, label, onchange) => el('label', { class: 'choice' },
+      el('input', { type: 'checkbox', checked, onchange: (event) => onchange(event.target.checked) }), label);
+
+    const nodes = [
+      el('h3', { text: 'Theme' }),
+      ...Object.keys(THEMES).map(themeChoice),
+      el('h3', { text: 'Button position' }),
+      radio('right', 'Right edge'),
+      radio('left', 'Left edge'),
+      radio('float', 'Floating'),
+      el('p', { class: 'muted small', text: 'Drag the button to move it. On an edge it snaps to the nearer side.' }),
+      el('button', {
+        class: 'act', type: 'button', text: 'Reset position',
+        onclick: () => { Object.assign(settings, { dock: DEFAULTS.dock, edgeY: DEFAULTS.edgeY, floatX: DEFAULTS.floatX, floatY: DEFAULTS.floatY }); saveSettings(); render(); },
+      }),
+    ];
+    if (typeof GM_notification === 'function') {
+      nodes.push(el('h3', { text: 'Notices' }), check(settings.desktopAlerts, 'Desktop alert for new TTT notices', (value) => { settings.desktopAlerts = value; saveSettings(); }));
+    }
+    const installed = [...scripts.values()];
+    if (installed.length) {
+      nodes.push(el('h3', { text: 'Script buttons' }),
+        el('p', { class: 'muted small', text: 'Connected scripts move their buttons into the hub. Tick one to keep its own button too.' }));
+      for (const script of installed) {
+        nodes.push(check(ownButton(script.id), script.name, (value) => {
+          if (value) settings.ownButtons[script.id] = true; else delete settings.ownButtons[script.id];
+          saveSettings();
+          send('ttt-hub:registered', { id: script.id, ownButton: value });
+        }));
+      }
+    }
+    nodes.push(el('p', { class: 'meta', text: `TTT Hub v${VERSION}` }), footer());
+    return nodes;
+  }
+
+  function footer() {
+    return el('div', { class: 'footer' }, 'Enjoying it? ', el('a', { href: DONATE_URL, target: '_blank', rel: 'noopener', text: 'Donate Xanax' }), ' 💊');
+  }
+
+  // ---- Start ----
+  function start() {
+    buildUI();
+    // Torn sometimes rebuilds the page body; put the button back if it goes.
+    setInterval(buildUI, 3000);
+    window.addEventListener('resize', scheduleRender);
+    document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && panelTab) { closePanel(); button.focus(); } });
+    document.addEventListener('pointerdown', (event) => { if (panelTab && !event.composedPath().includes(host)) closePanel(); }, true);
+    onRemoteChange(SETTINGS_KEY, () => {
+      settings = loadSettings();
+      for (const id of scripts.keys()) send('ttt-hub:registered', { id, ownButton: ownButton(id) });
+      scheduleRender();
+    });
+    onRemoteChange(NOTICE_STATE_KEY, () => { noticeState = loadNoticeState(); scheduleRender(); });
+    onRemoteChange(NOTICE_CACHE_KEY, () => refreshNotices());
+    refreshCatalogue();
+    refreshNotices();
+    setInterval(() => refreshNotices(), NOTICE_REFRESH);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshNotices(); });
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
+  else start();
+})();

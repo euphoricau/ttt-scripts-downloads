@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT - Bazaar Saved-Price Filler
 // @namespace    local.torn.bazaar-saved-price
-// @version      1.1.4
+// @version      1.1.5
 // @description  Fills only already-priced Bazaar Add rows, with optional market-value adjustments.
 // @author       John
 // @license      MIT
@@ -20,7 +20,7 @@
   if (window.top !== window.self || window.__tornBazaarSavedPriceFiller) return;
   window.__tornBazaarSavedPriceFiller = true;
 
-  const VERSION = '1.1.4';
+  const VERSION = '1.1.5';
   const IDS = {
     panel: 'tbspf-panel',
     status: 'tbspf-status',
@@ -30,6 +30,18 @@
   };
   const AUTO_KEY = 'tbspf_auto_fill_v1';
   const ADJUSTMENT_KEY = 'tbspf_market_adjustment_v1';
+  // Theme: Clause (the original look) unless the player picked another one.
+  const THEME_KEY = 'tbspf_theme_v1';
+  const THEMES = { clause: 'Clause (default)', ttt: 'TTT', light: 'Light' };
+  // TTT symbol, traced from branding/ttt-logo-reference.webp (README-branding.md).
+  const TTT_MARK = '<svg viewBox="0 0 1080 550" aria-hidden="true" focusable="false"><path fill="#DBC2F7" d="M0 0H446V142H296V549H149V142H0ZM635 0H1080V142H931V549H784V142H635Z"/><path fill="#941CF1" fill-rule="evenodd" d="M448 0H633V398H782V549H299V398H448ZM467 19V417H318V530H763V417H614V19Z"/></svg>';
+
+  function readTheme() {
+    try {
+      const value = GM_getValue(THEME_KEY, 'clause');
+      return Object.prototype.hasOwnProperty.call(THEMES, value) ? value : 'clause';
+    } catch (_) { return 'clause'; }
+  }
   const MARKET_VALUE_SELECTOR = '[title="Market value" i], [aria-label="Market value" i], .rrp, [class*="rrp___"]';
   const ITEM_IMAGE_SELECTOR = 'img[src*="/items/"], img[src*="items/"]';
   const ROW_SELECTOR = [
@@ -289,7 +301,11 @@
     const style = document.createElement('style');
     style.id = IDS.style;
     style.textContent = `
+      /* Clause: the original colours, and the default. Theme colours apply only inside this panel. */
       #${IDS.panel} {
+        --text: #e9ece7; --bg: rgba(25, 28, 24, .96); --line: rgba(130, 160, 95, .65); --title: #b9dd8a;
+        --btn-line: #668b40; --btn-text: #eff8e4; --btn-bg: #385523; --field-bg: #292e25; --status: #bdc3b8;
+        --version: #a4aea0; --focus: #b9dd8a;
         position: fixed;
         top: 14px;
         left: 14px;
@@ -297,23 +313,39 @@
         width: min(360px, calc(100vw - 28px));
         box-sizing: border-box;
         padding: 10px 11px;
-        border: 1px solid rgba(130, 160, 95, .65);
+        border: 1px solid var(--line);
         border-radius: 8px;
-        color: #e9ece7;
-        background: rgba(25, 28, 24, .96);
+        color: var(--text);
+        background: var(--bg);
         box-shadow: 0 8px 26px rgba(0, 0, 0, .38);
         font: 12px/1.35 Arial, sans-serif;
       }
+      #${IDS.panel}[data-theme="ttt"] {
+        --text: #f3ecfd; --bg: #101118; --line: #4a4b6e; --title: #dbc2f7; --btn-line: #941cf1; --btn-text: #fff;
+        --btn-bg: #941cf1; --field-bg: #191a26; --status: #bdb1d1; --version: #a397b9; --focus: #dbc2f7;
+      }
+      #${IDS.panel}[data-theme="light"] {
+        --text: #16131f; --bg: #fff; --line: #a89cc0; --title: #5a0fa0; --btn-line: #7b14c9; --btn-text: #fff;
+        --btn-bg: #7b14c9; --field-bg: #f5f2fa; --status: #514963; --version: #5f5772; --focus: #7b14c9;
+      }
+      #${IDS.panel} :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
       #${IDS.panel} .tbspf-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-      #${IDS.panel} .tbspf-title { color: #b9dd8a; font-weight: 700; }
+      #${IDS.panel} .tbspf-brand { display: inline-flex; align-items: center; gap: 8px; }
+      #${IDS.panel} .tbspf-lockup { display: inline-grid; justify-items: center; gap: 4px; padding: 5px 7px 4px; border-radius: 6px; background: #101118; color: #dbc2f7; }
+      #${IDS.panel} .tbspf-lockup svg { width: 40px; height: auto; display: block; }
+      #${IDS.panel} .tbspf-lockup span { font: 800 7px/1 Arial, sans-serif; letter-spacing: .2em; margin-right: -.2em; white-space: nowrap; }
+      #${IDS.panel} .tbspf-title { color: var(--title); font-weight: 700; }
       #${IDS.panel} .tbspf-actions { display: flex; align-items: center; gap: 8px; }
       #${IDS.panel} label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; user-select: none; }
-      #${IDS.panel} button { padding: 4px 8px; border: 1px solid #668b40; border-radius: 5px; color: #eff8e4; background: #385523; font: 700 11px Arial, sans-serif; cursor: pointer; }
+      #${IDS.panel} button { padding: 4px 8px; border: 1px solid var(--btn-line); border-radius: 5px; color: var(--btn-text); background: var(--btn-bg); font: 700 11px Arial, sans-serif; cursor: pointer; }
       #${IDS.panel} button:hover { filter: brightness(1.12); }
       #${IDS.panel} .tbspf-pricing { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
-      #${IDS.panel} .tbspf-adjustment { width: 86px; padding: 4px 6px; border: 1px solid #668b40; border-radius: 5px; color: inherit; background: #292e25; font: inherit; }
-      #${IDS.status} { margin-top: 6px; color: #bdc3b8; }
-      #${IDS.panel} .tbspf-version { display: block; margin-top: 3px; color: #a4aea0; font-size: 10px; text-align: right; }
+      #${IDS.panel} .tbspf-adjustment, #${IDS.panel} .tbspf-theme select { width: 86px; padding: 4px 6px; border: 1px solid var(--btn-line); border-radius: 5px; color: inherit; background: var(--field-bg); font: inherit; }
+      #${IDS.panel} .tbspf-theme select { width: auto; padding: 2px 4px; }
+      #${IDS.status} { margin-top: 6px; color: var(--status); }
+      #${IDS.panel} .tbspf-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 3px; }
+      #${IDS.panel} .tbspf-theme { color: var(--status); font-size: 11px; }
+      #${IDS.panel} .tbspf-version { display: block; margin-top: 3px; color: var(--version); font-size: 10px; text-align: right; }
       [data-tbspf-filled="true"] { box-shadow: inset 3px 0 0 rgba(126, 184, 77, .8); }
     `;
     document.head.appendChild(style);
@@ -327,7 +359,10 @@
     panel.setAttribute('aria-label', 'Bazaar saved-price filler');
     panel.innerHTML = `
       <div class="tbspf-head">
-        <span class="tbspf-title">Bazaar saved-price fill</span>
+        <span class="tbspf-brand">
+          <span class="tbspf-lockup" role="img" aria-label="TTT Bazaar Filler">${TTT_MARK}<span aria-hidden="true">BAZAAR FILLER</span></span>
+          <span class="tbspf-title">Bazaar saved-price fill</span>
+        </span>
         <span class="tbspf-actions">
           <label><input id="${IDS.toggle}" type="checkbox"> Auto</label>
           <button id="${IDS.fill}" type="button">Fill now</button>
@@ -339,8 +374,18 @@
         <button class="tbspf-preset" type="button" title="Set prices 5% above market value">+5%</button>
       </div>
       <div id="${IDS.status}" role="status">Looking for priced items…</div>
-      <small class="tbspf-version">v${VERSION}</small>
+      <div class="tbspf-foot">
+        <label class="tbspf-theme">Theme <select>${Object.entries(THEMES).map(([value, label]) => `<option value="${value}">${label}</option>`).join('')}</select></label>
+        <small class="tbspf-version">v${VERSION}</small>
+      </div>
     `;
+    panel.dataset.theme = readTheme();
+    const theme = panel.querySelector('.tbspf-theme select');
+    theme.value = panel.dataset.theme;
+    theme.addEventListener('change', () => {
+      panel.dataset.theme = theme.value;
+      try { GM_setValue(THEME_KEY, theme.value); } catch (_) { /* Storage can be unavailable. */ }
+    });
     document.body.appendChild(panel);
     state.panel = panel;
     state.status = panel.querySelector(`#${IDS.status}`);

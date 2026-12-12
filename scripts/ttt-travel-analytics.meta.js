@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name ttt-Travelytics (Beta)
 // @namespace https://torn.euphoric.live/
-// @version 0.1.2
+// @version 0.1.3
 // @description Beta travel counts for all Torn destinations on the Travel Agency map.
 // @match https://www.torn.com/travelagency.php*
 // @run-at document-idle

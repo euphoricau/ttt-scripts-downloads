@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Chat++
 // @namespace    https://torn.euphoric.live/
-// @version      0.3.0
+// @version      0.3.2
 // @description  Torn chat in its own window, with themes, alerts, sounds, GIFs, quick replies and more.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -41,7 +41,7 @@
   // Option 3 (later): set GIF_PROXY_URL to the TTT GIF Proxy, clear GIPHY_KEY, then rotate the key.
   const GIPHY_KEY = 'amKsXP5PoR8clnMRr9RR5iyAvqrTcpwh';
   const GIF_PROXY_URL = '';
-  const VERSION = '0.3.0';
+  const VERSION = '0.3.2';
 
   const POPOUT_NAME = 'ttt-chat-popout';
   const POPOUT_HASH = 'ttt-chat-popout';
@@ -61,7 +61,14 @@
     torn: { bg: '#17191c', panel: '#222529', text: '#e9ebee', muted: '#a8adb5', accent: '#2ca36c', link: '#7cc4ff', mention: '#6b4b12', mine: '#1f3a2c', theirs: '#24272c' },
     pda: { bg: '#121821', panel: '#1b2430', text: '#e6edf5', muted: '#9fb0c3', accent: '#3d8bfd', link: '#8cc8ff', mention: '#5a3f12', mine: '#1d3557', theirs: '#1f2833' },
     contrast: { bg: '#000000', panel: '#111111', text: '#ffffff', muted: '#d0d0d0', accent: '#ffd400', link: '#7fdcff', mention: '#7a5a00', mine: '#003a1f', theirs: '#1a1a1a' },
+    // TTT brand themes (README-branding.md).
+    ttt: { bg: '#101118', panel: '#191a26', text: '#f3ecfd', muted: '#bdb1d1', accent: '#941cf1', link: '#dbc2f7', mention: '#4a2a70', mine: '#2c1d48', theirs: '#1e1f2e' },
+    light: { bg: '#ffffff', panel: '#f5f2fa', text: '#16131f', muted: '#514963', accent: '#7b14c9', link: '#5a0fa0', mention: '#f6e2a8', mine: '#ece0fb', theirs: '#f1eef6' },
   };
+  // "torn" is the original look, now called Clause. Its key stays so saved choices keep working.
+  const THEME_LABELS = { torn: 'Clause (default)', ttt: 'TTT', light: 'Light', pda: 'PDA', contrast: 'High contrast' };
+  // TTT symbol, traced from branding/ttt-logo-reference.webp. Always shown on the brand's near-black tile.
+  const TTT_MARK = '<svg class="ttt-mark" viewBox="0 0 1080 550" aria-hidden="true" focusable="false"><path fill="#DBC2F7" d="M0 0H446V142H296V549H149V142H0ZM635 0H1080V142H931V549H784V142H635Z"/><path fill="#941CF1" fill-rule="evenodd" d="M448 0H633V398H782V549H299V398H448ZM467 19V417H318V530H763V417H614V19Z"/></svg>';
   const COLOUR_LABELS = { bg: 'Background', panel: 'Panels', text: 'Text', muted: 'Secondary text', accent: 'Accent', link: 'Links', mention: 'Mention highlight', mine: 'Your messages', theirs: 'Their messages' };
   const ICON_POSITIONS = { 'bottom-left': 'Bottom left', 'bottom-right': 'Bottom right', 'middle-left': 'Middle left', 'middle-right': 'Middle right' };
   const CHAT_COLOURS = ['', '#2ca36c', '#3d8bfd', '#e5a50a', '#d84b4b', '#a35bd8', '#1fb5b5'];
@@ -113,6 +120,13 @@
       else node.setAttribute(key, value === true ? '' : String(value));
     }
     for (const child of children.flat()) if (child !== null && child !== undefined && child !== false) node.append(child);
+    return node;
+  }
+  // The TTT symbol with the surface name in capitals beneath it, as in the reference logo.
+  function tttLockup(word) {
+    const node = el('span', { class: 'tcp-lockup', role: 'img', 'aria-label': word });
+    node.innerHTML = TTT_MARK;
+    node.append(el('span', { 'aria-hidden': 'true', text: word.toUpperCase() }));
     return node;
   }
   const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -373,6 +387,10 @@
       .tcp-side { display: flex; flex-direction: column; min-height: 0; background: var(--tcp-panel); border-right: 1px solid rgba(127,127,127,.25); }
       .tcp-brand { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 10px; border-bottom: 1px solid rgba(127,127,127,.2); }
       .tcp-brand strong { font-size: 15px; }
+      .tcp-lockup { display: inline-grid; justify-items: center; gap: 5px; padding: 7px 9px 6px; border-radius: 8px; background: #101118; color: #dbc2f7; }
+      .tcp-lockup .ttt-mark { width: 54px; height: auto; display: block; }
+      .tcp-lockup span { font: 800 9px/1 system-ui, -apple-system, Segoe UI, Arial, sans-serif; letter-spacing: .22em; margin-right: -.22em; white-space: nowrap; }
+      .tcp-headline { display: grid; justify-items: start; gap: 8px; }
       .tcp-brand small { display: block; color: var(--tcp-muted); font-size: 10px; letter-spacing: .08em; text-transform: uppercase; }
       .tcp-list { flex: 1; overflow: auto; padding: 6px; }
       .tcp-chat { display: flex; align-items: center; gap: 6px; width: 100%; padding: 8px; border: 0; border-left: 4px solid transparent;
@@ -832,7 +850,7 @@
     const usingBuiltIn = !settings.giphyKey && (GIF_PROXY_URL || GIPHY_KEY);
     const wrap = el('div', { id: 'tcp-settings', class: 'tcp-ui', onclick: (event) => { if (event.target === wrap) close(); } },
       el('div', { class: 'tcp-modal', role: 'dialog', 'aria-label': 'Chat++ settings' },
-        el('div', { class: 'tcp-head' }, el('div', {}, el('small', { class: 'tcp-note', text: 'TTT · That Torn Tool' }), el('h2', { text: 'Chat++ settings' })),
+        el('div', { class: 'tcp-head' }, el('div', { class: 'tcp-headline' }, tttLockup('TTT Chat++'), el('h2', { text: 'Chat++ settings' })),
           el('button', { class: 'tcp-btn tcp-icon', type: 'button', 'aria-label': 'Close', text: '×', onclick: close })),
 
         el('h3', { text: 'Popout window' }),
@@ -848,7 +866,7 @@
         el('p', { text: 'Always on top: Microsoft PowerToys → Always On Top, then press Win + Ctrl + T on the popout.' }),
 
         el('h3', { text: 'Look' }),
-        el('div', { class: 'tcp-row' }, el('label', {}, 'Theme', select({ torn: 'Torn dark', pda: 'PDA', contrast: 'High contrast' }, settings.theme,
+        el('div', { class: 'tcp-row' }, el('label', {}, 'Theme', select(THEME_LABELS, settings.theme,
           (value) => update(() => { settings.theme = value; settings.colours = {}; }))),
         el('button', { class: 'tcp-btn', type: 'button', text: 'Reset colours', onclick: () => { update(() => { settings.colours = {}; }); openSettings(); } })),
         colours,
@@ -927,11 +945,33 @@
     return from <= to ? current >= from && current < to : current >= from || current < to;
   }
 
+  // ---- TTT Hub connection (protocol in README-hub.md) ----
+  // Without the hub nothing answers, and the script keeps its own button.
+  function connectTttHub(info, { onAction, onOwnButton }) {
+    const send = (type, detail) => document.dispatchEvent(new CustomEvent(type, { detail: JSON.stringify(detail) }));
+    const parse = (detail) => { try { return JSON.parse(detail); } catch (_) { return null; } };
+    const register = () => send('ttt-hub:register', info);
+    document.addEventListener('ttt-hub:ready', register);
+    document.addEventListener('ttt-hub:registered', (event) => {
+      const data = parse(event.detail);
+      if (data?.id === info.id) onOwnButton(data.ownButton === true);
+    });
+    document.addEventListener('ttt-hub:action', (event) => {
+      const data = parse(event.detail);
+      if (data?.id === info.id) onAction(data.action);
+    });
+    if (document.documentElement.hasAttribute('data-ttt-hub')) register();
+    return { badge: (count) => send('ttt-hub:badge', { id: info.id, count }) };
+  }
+
   // ---- Normal Torn tab: launcher, hiding chat while popped out, auto-open ----
   function runTab() {
     let launcher = null;
     let showHere = false;
     let lastAlive = null;
+    let hubHasButton = false;
+    let lastHubBadge = -1;
+    let hub = null;
 
     function buildLauncher() {
       launcher = el('div', { id: 'tcp-launcher', class: 'tcp-ui' });
@@ -956,7 +996,9 @@
       document.documentElement.classList.toggle('tcp-hidden', hide);
       if (!launcher?.isConnected) buildLauncher();
       launcher.dataset.pos = settings.iconPosition;
-      launcher.hidden = !settings.showLauncher && !hide;
+      // With the hub, its menu has "Show/hide chat here", so this button can go too.
+      launcher.hidden = hubHasButton || (!settings.showLauncher && !hide);
+      if (hub && unread !== lastHubBadge) { lastHubBadge = unread; hub.badge(unread); }
       const key = `${alive}:${hide}:${unread}:${settings.hideElsewhere}:${showHere}`;
       if (!force && key === lastAlive) return;
       lastAlive = key;
@@ -973,6 +1015,23 @@
         el('button', { class: 'tcp-btn tcp-icon', type: 'button', 'aria-label': 'Chat++ settings', title: 'Chat++ settings', text: '⚙', onclick: openSettings }));
       launcher.replaceChildren(dock, extra);
     }
+
+    // The hub answers during this call, before the launcher exists, so onOwnButton only renders
+    // once it does.
+    hub = connectTttHub({
+      id: 'ttt-chat-popout',
+      name: 'TTT Chat++',
+      version: VERSION,
+      icon: chatSvg,
+      actions: [{ id: 'open', label: 'Open chat' }, { id: 'here', label: 'Show/hide here' }, { id: 'settings', label: 'Settings' }],
+    }, {
+      onOwnButton: (own) => { hubHasButton = !own; lastHubBadge = -1; if (launcher) render(true); },
+      onAction: (action) => {
+        if (action === 'open') bringUpChat();
+        else if (action === 'here') { showHere = !showHere; render(true); }
+        else if (action === 'settings') openSettings();
+      },
+    });
 
     buildLauncher();
     render(true);
@@ -1022,6 +1081,8 @@
   // ---- Popout window ----
   function runPopout() {
     document.documentElement.classList.add('tcp-popout');
+    // The chat window is chat only: no TTT Hub button in it.
+    document.dispatchEvent(new CustomEvent('ttt-hub:hide-here', { detail: '{}' }));
     const state = {
       root: null, tabs: [], assignments: new Map(), itemKeys: new WeakMap(), selected: null,
       previousUnread: new Map(), recentMention: new Map(), lastAlert: new Map(), quietUntil: Date.now() + 4000,
@@ -1043,7 +1104,7 @@
     document.body.append(pop);
     const app = el('div', { id: 'tcp-app', class: 'tcp-ui view-list' },
       el('aside', { class: 'tcp-side' },
-        el('div', { class: 'tcp-brand' }, el('div', {}, el('small', { text: 'TTT · That Torn Tool' }), el('strong', { text: 'Chat++' })),
+        el('div', { class: 'tcp-brand' }, tttLockup('TTT Chat++'),
           el('button', { class: 'tcp-btn tcp-icon', type: 'button', title: 'Settings', 'aria-label': 'Settings', text: '⚙', onclick: openSettings })),
         list),
       el('section', { class: 'tcp-main' },

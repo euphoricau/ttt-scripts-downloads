@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name ttt-Travelytics (Beta)
 // @namespace https://torn.euphoric.live/
-// @version 0.1.2
+// @version 0.1.3
 // @description Beta travel counts for all Torn destinations on the Travel Agency map.
 // @match https://www.torn.com/travelagency.php*
 // @run-at document-idle
@@ -118,7 +118,32 @@
   const header = element('header');
   const refresh = element('button', 'Refresh');
   refresh.type = 'button';
-  header.append(element('strong', 'ttt-Travelytics (Beta)'), refresh);
+  // TTT symbol (README-branding.md) with the script name in capitals beneath it.
+  const lockup = element('span', '', 'ttt-lockup');
+  lockup.setAttribute('role', 'img');
+  lockup.setAttribute('aria-label', 'TTT Travelytics');
+  lockup.innerHTML = '<svg viewBox="0 0 1080 550" aria-hidden="true" focusable="false"><path fill="#DBC2F7" d="M0 0H446V142H296V549H149V142H0ZM635 0H1080V142H931V549H784V142H635Z"/><path fill="#941CF1" fill-rule="evenodd" d="M448 0H633V398H782V549H299V398H448ZM467 19V417H318V530H763V417H614V19Z"/></svg>';
+  const lockupWord = element('span', 'TRAVELYTICS');
+  lockupWord.setAttribute('aria-hidden', 'true');
+  lockup.append(lockupWord);
+  const titleWrap = element('span', '', 'title');
+  titleWrap.append(lockup, element('strong', 'ttt-Travelytics (Beta)'));
+  header.append(titleWrap, refresh);
+
+  // Theme: Clause (the original look) unless the player picked another one.
+  const themeKey = 'ttt.travelytics.theme.v1';
+  const themes = { clause: 'Clause (default)', ttt: 'TTT', light: 'Light' };
+  const themeLabel = element('label', '', 'theme');
+  const themeSelect = element('select');
+  for (const [value, label] of Object.entries(themes)) themeSelect.append(new Option(label, value));
+  const savedTheme = GM_getValue(themeKey, 'clause');
+  themeSelect.value = Object.hasOwn(themes, savedTheme) ? savedTheme : 'clause';
+  panel.dataset.theme = themeSelect.value;
+  themeSelect.addEventListener('change', () => {
+    panel.dataset.theme = themeSelect.value;
+    GM_setValue(themeKey, themeSelect.value);
+  });
+  themeLabel.append('Theme ', themeSelect);
   const grid = element('ul');
   const status = element('span');
   status.setAttribute('role', 'status');
@@ -127,7 +152,7 @@
   attribution.href = source;
   attribution.target = '_blank';
   attribution.rel = 'noopener noreferrer';
-  footer.append(attribution, ' · Rounded lower bounds · ', status);
+  footer.append(attribution, ' · Rounded lower bounds · ', status, themeLabel);
   panel.append(header, grid, footer);
 
   function render(board) {
@@ -174,30 +199,54 @@
   }
 
   GM_addStyle(`
+    /* Clause: the original colours, and the default. Theme colours apply only inside this card. */
     #ttt-travel-analytics {
-      margin: 0 0 10px; padding: 10px; background: #fafafa; color: #111;
-      border: 1px solid #d3d3d3; border-radius: 8px; font-size: 12px;
+      --bg: #fafafa; --text: #111; --line: #d3d3d3; --btn-text: #222; --btn-bg: #fff; --btn-line: #bbb;
+      --tile-bg: #fff; --tile-line: #ddd; --strong: #000; --in: #126332; --out: #a02525; --foot: #444;
+      --link: #215783; --focus: #215783;
+      margin: 0 0 10px; padding: 10px; background: var(--bg); color: var(--text);
+      border: 1px solid var(--line); border-radius: 8px; font-size: 12px;
+    }
+    #ttt-travel-analytics[data-theme="ttt"] {
+      --bg: #101118; --text: #f3ecfd; --line: #2f3047; --btn-text: #f3ecfd; --btn-bg: #25263a; --btn-line: #4a4b6e;
+      --tile-bg: #191a26; --tile-line: #2f3047; --strong: #fff; --in: #6fdc9c; --out: #ff8a9a; --foot: #bdb1d1;
+      --link: #dbc2f7; --focus: #dbc2f7;
+    }
+    #ttt-travel-analytics[data-theme="light"] {
+      --bg: #fff; --text: #16131f; --line: #d9d0e8; --btn-text: #16131f; --btn-bg: #f5f2fa; --btn-line: #a89cc0;
+      --tile-bg: #f5f2fa; --tile-line: #d9d0e8; --strong: #16131f; --in: #126332; --out: #a02525; --foot: #514963;
+      --link: #5a0fa0; --focus: #7b14c9;
     }
     #ttt-travel-analytics header {
       display: flex; align-items: center; justify-content: space-between; gap: 8px;
     }
-    #ttt-travel-analytics button {
-      color: #222; background: #fff; border: 1px solid #bbb; border-radius: 4px;
+    #ttt-travel-analytics .title { display: flex; align-items: center; gap: 8px; }
+    #ttt-travel-analytics .ttt-lockup {
+      display: inline-grid; justify-items: center; gap: 4px; padding: 5px 7px 4px; border-radius: 6px;
+      background: #101118; color: #dbc2f7;
+    }
+    #ttt-travel-analytics .ttt-lockup svg { width: 40px; height: auto; display: block; }
+    #ttt-travel-analytics .ttt-lockup span { font: 800 7px/1 system-ui, sans-serif; letter-spacing: .2em; margin-right: -.2em; }
+    #ttt-travel-analytics button, #ttt-travel-analytics select {
+      color: var(--btn-text); background: var(--btn-bg); border: 1px solid var(--btn-line); border-radius: 4px;
       padding: 4px 9px; font: inherit; cursor: pointer;
     }
+    #ttt-travel-analytics select { padding: 2px 4px; }
+    #ttt-travel-analytics .theme { float: right; display: inline-flex; align-items: center; gap: 4px; margin-left: 8px; }
+    #ttt-travel-analytics :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
     #ttt-travel-analytics ul {
       display: grid; grid-template-columns: repeat(auto-fit, minmax(105px, 1fr));
       gap: 5px; margin: 8px 0; padding: 0; list-style: none;
     }
     #ttt-travel-analytics li {
-      display: grid; gap: 2px; padding: 6px; background: #fff; border-radius: 4px;
-      border: 1px solid #ddd; font-variant-numeric: tabular-nums;
+      display: grid; gap: 2px; padding: 6px; background: var(--tile-bg); border-radius: 4px;
+      border: 1px solid var(--tile-line); font-variant-numeric: tabular-nums;
     }
-    #ttt-travel-analytics li b { color: #000; }
-    #ttt-travel-analytics .inbound { color: #126332; }
-    #ttt-travel-analytics .returning { color: #a02525; }
-    #ttt-travel-analytics footer { color: #444; }
-    #ttt-travel-analytics a { color: #215783; }
+    #ttt-travel-analytics li b { color: var(--strong); }
+    #ttt-travel-analytics .inbound { color: var(--in); }
+    #ttt-travel-analytics .returning { color: var(--out); }
+    #ttt-travel-analytics footer { color: var(--foot); display: flow-root; }
+    #ttt-travel-analytics a { color: var(--link); }
   `);
 
   refresh.addEventListener('click', loadBoard);

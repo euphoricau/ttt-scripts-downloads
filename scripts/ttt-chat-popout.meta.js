@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Chat++
 // @namespace    https://torn.euphoric.live/
-// @version      0.3.0
+// @version      0.3.2
 // @description  Torn chat in its own window, with themes, alerts, sounds, GIFs, quick replies and more.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*

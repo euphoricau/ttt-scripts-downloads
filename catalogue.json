@@ -1,0 +1,60 @@
+{
+  "scripts": [
+    {
+      "id": "ttt-hub",
+      "name": "TTT Hub",
+      "description": "One TTT button for your TTT scripts: open them, find new ones, and see TTT service notices.",
+      "version": "0.2.0",
+      "tags": [
+        "tampermonkey",
+        "beta"
+      ],
+      "install": "https://euphoricau.github.io/ttt-scripts-downloads/scripts/ttt-hub.user.js"
+    },
+    {
+      "id": "ttt-medevade",
+      "name": "TTT - MedEvade",
+      "description": "Guides hospital recovery and travel using Torn's visible controls.",
+      "version": "0.1.6",
+      "tags": [
+        "tampermonkey",
+        "pda",
+        "beta"
+      ],
+      "install": "https://euphoricau.github.io/ttt-scripts-downloads/scripts/ttt-medevade.user.js"
+    },
+    {
+      "id": "torn-bazaar-saved-price",
+      "name": "TTT - Bazaar Saved-Price Filler",
+      "description": "Fills only already-priced Bazaar Add rows, with optional market-value adjustments.",
+      "version": "1.1.5",
+      "tags": [
+        "tampermonkey",
+        "pda"
+      ],
+      "install": "https://euphoricau.github.io/ttt-scripts-downloads/scripts/torn-bazaar-saved-price.user.js"
+    },
+    {
+      "id": "ttt-travel-analytics",
+      "name": "ttt-Travelytics (Beta)",
+      "description": "Beta travel counts for all Torn destinations on the Travel Agency map.",
+      "version": "0.1.3",
+      "tags": [
+        "tampermonkey",
+        "beta"
+      ],
+      "install": "https://euphoricau.github.io/ttt-scripts-downloads/scripts/ttt-travel-analytics.user.js"
+    },
+    {
+      "id": "ttt-chat-popout",
+      "name": "TTT Chat++",
+      "description": "Torn chat in its own window, with themes, alerts, sounds, GIFs, quick replies and more.",
+      "version": "0.3.2",
+      "tags": [
+        "tampermonkey",
+        "beta"
+      ],
+      "install": "https://euphoricau.github.io/ttt-scripts-downloads/scripts/ttt-chat-popout.user.js"
+    }
+  ]
+}
