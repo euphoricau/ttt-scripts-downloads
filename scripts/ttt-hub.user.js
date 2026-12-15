@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.3.1
+// @version      0.3.2
 // @description  Manage TTT scripts, daily reminders and Item Market and bazaar price highlights with the TTT Dashboard.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -44,7 +44,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.3.1';
+  const VERSION = '0.3.2';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -222,7 +222,7 @@
     const hidden = muted.day === today ? muted : {};
     const result = [];
     if (prefs.prayer && !hidden.prayer && !log.prayed)
-      result.push(['prayer', log.prayed === false ? 'Prayer due today' : 'Check today’s prayer · no log yet']);
+      result.push(['prayer', log.prayed === false ? 'Prayer due today' : 'Check prayer for today · no log yet']);
     if (prefs.shops && !hidden.shops && (log.buys == null || log.buys < log.cap))
       result.push(['shops', log.buys == null ? 'Check city shop buys · no log yet' : (log.cap - log.buys) + ' city shop buys left']);
     return result;

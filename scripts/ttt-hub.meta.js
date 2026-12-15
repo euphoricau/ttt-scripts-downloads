@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.3.1
+// @version      0.3.2
 // @description  Manage TTT scripts, daily reminders and Item Market and bazaar price highlights with the TTT Dashboard.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
