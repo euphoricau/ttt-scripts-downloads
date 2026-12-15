@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.3.5
+// @version      0.3.6
 // @description  Manage TTT scripts, reminders and price highlights. Torn PDA uses its configured key for public NPC and Export prices from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -43,7 +43,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.3.5';
+  const VERSION = '0.3.6';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -350,9 +350,9 @@
       const id = buy.getAttribute('aria-controls').split('-').pop();
       if (itemId(id)) ids.add(id);
     }
-    for (const child of row.querySelectorAll('[data-item-id],[data-itemid],img[src*="/items/"],img[data-src*="/items/"]')) {
+    for (const child of row.querySelectorAll('[data-item-id],[data-itemid],img[src*="/items/"],img[data-src*="/items/"],img[srcset*="/items/"]')) {
       const id = child.getAttribute('data-item-id') || child.getAttribute('data-itemid') ||
-        (child.dataset.src || child.src)?.match(/\/items\/(\d+)(?:\/|\.|$)/)?.[1];
+        (child.dataset.src || child.currentSrc || child.src || child.srcset)?.match(/\/items\/(\d+)(?:\/|\.|$)/)?.[1];
       if (itemId(id)) ids.add(id);
     }
     if (!ids.size) {
@@ -382,6 +382,47 @@
     if (!/^\$?\s*(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(raw)) return 0;
     return Number(raw.replace(/[$,\s]/g, ''));
   }
+  // A virtualized bazaar row can contain several unrelated item cards.
+  // Keep the price and item ID inside one card, including the mobile layout.
+  const bazaarCards = '[class*="itemDescription_"], [class^="item_"], [class*=" item_"], [class*="itemCard"], [class*="bazaarItem"], .items-list > li';
+  const bazaarPrices = priceSelector + ', [class^="price_"], [class*=" price_"], [class*="priceMobile_"], [class*="itemPrice_"]';
+  function bazaarUnitPrice(node) {
+    if (node.hasAttribute('data-unit-price')) return unitPrice(node);
+    // On mobile the first child holds the price. Later children can be
+    // quantity, change indicators or the total. Never pick a later dollar value.
+    const first = Array.from(node.childNodes).find(child => child.textContent.trim());
+    const raw = first?.textContent.trim() || '';
+    if (first?.matches?.('[class*="total" i], [class*="quantity" i], del, s')) return 0;
+    const exact = unitPrice(node);
+    if (exact) return exact;
+    const match = raw.match(/^(?:price\s*:?\s*)?\$\s*((?:\d{1,3}(?:,\d{3})+|\d+))(?=\s*(?:$|each\b|per item\b|[×x]\s*\d|[([]|[+-]\d+%))/i);
+    if (!match) return 0;
+    const tail = node.textContent.trim().slice(raw.length).trimStart();
+    if (/^[.,]|^\d+$/.test(tail)) return 0;
+    return Number(match[1].replace(/,/g, ''));
+  }
+  function bazaarCard(node) {
+    const card = node.closest(bazaarCards);
+    if (card) return card;
+    // Some layouts only expose the image and price, without a named card.
+    const root = node.closest('[data-testid="bazaar-items"], #bazaarRoot, .bazaar-main-wrap');
+    if (!root) return null;
+    for (let parent = node.parentElement; parent && parent !== root; parent = parent.parentElement) {
+      if (parent.querySelector('img[src*="/items/"],img[data-src*="/items/"]')) {
+        return parent.querySelectorAll(bazaarPrices).length === 1 ? parent : null;
+      }
+    }
+    return null;
+  }
+  function bazaarItemId(card) {
+    const id = rowId(card);
+    if (id !== null) return id;
+    // A sibling image can sit outside the description. Never reach up
+    // to a shared grid row to infer one item's identity from another.
+    const outer = card.parentElement?.closest(bazaarCards + ',[data-item-id],[data-itemid],li[data-item]');
+    return outer && outer.querySelectorAll('[class*="itemDescription_"]').length <= 1 ? rowId(outer) : null;
+  }
+  const markedCards = new Set();
   const marked = new Set();
   let scanTimer, observer;
   function scan() {
@@ -389,21 +430,31 @@
     const market = /[?&]sid=itemmarket(?:&|$)/i.test(location.search) && !/view=(?:add|sell|manage)/i.test(location.hash);
     const bazaar = (location.pathname === '/bazaar.php' || /[?&]sid=bazaar(?:&|$)/i.test(location.search)) && !/add|manage|edit/i.test(location.hash);
     if ((market || bazaar) && prefs.npc) refreshPrices();
-    const found = new Set();
+    const found = new Set(), cards = new Set();
     if ((market || bazaar) && (Object.keys(prefs.targets).length || (prefs.npc && prices.size))) {
       observer.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true,
-        attributeFilter: ['src', 'data-src', 'aria-controls', 'alt', 'data-item', 'data-item-id', 'data-itemid', 'data-unit-price'] });
+        attributeFilter: ['src', 'data-src', 'srcset', 'aria-controls', 'alt', 'data-item', 'data-item-id', 'data-itemid', 'data-unit-price'] });
       const selected = location.href.match(/[?&#/]itemID=(\d+)(?:[&#/]|$)/i)?.[1];
-      for (const node of document.querySelectorAll(priceSelector)) {
-        if (node.matches('input') || node.querySelector('input,' + priceSelector)) continue;
-        const id = listingId(node, market && selected);
+      const selector = bazaar ? bazaarPrices : priceSelector;
+      for (const node of document.querySelectorAll(selector)) {
+        if (node.matches('input') || node.querySelector('input,' + selector)) continue;
+        const card = bazaar && bazaarCard(node);
+        if (card && card.querySelector('[class*="isBlockedForBuying_"]')) continue;
+        const id = card ? bazaarItemId(card) : listingId(node, market && selected);
         if (!id) continue;
-        const label = deal(id, unitPrice(node));
+        const label = deal(id, bazaar ? bazaarUnitPrice(node) : unitPrice(node));
         if (!label) continue;
+        if (card) {
+          cards.add(card);
+          if (card.dataset.tttBazaarDeal !== label) card.dataset.tttBazaarDeal = label;
+        }
         found.add(node);
         if (node.dataset.tttDeal !== label) node.dataset.tttDeal = label;
       }
     } else observer.disconnect();
+    for (const old of markedCards) if (!cards.has(old)) delete old.dataset.tttBazaarDeal;
+    markedCards.clear();
+    for (const card of cards) markedCards.add(card);
     for (const old of marked) if (!found.has(old)) delete old.dataset.tttDeal;
     marked.clear();
     for (const node of found) marked.add(node);
@@ -413,6 +464,9 @@
   }
   function startCompanion() {
     document.head.append(el('style', { text:
+      '[data-ttt-bazaar-deal]{outline:2px solid #bb89ff!important;outline-offset:-2px;background-color:#8c44e429!important}' +
+      '[data-ttt-bazaar-deal^="NPC"]{outline-color:#39d899!important;background-color:#12c98629!important}' +
+      '[data-ttt-bazaar-deal^="Export"]{outline-color:#62bdff!important;background-color:#389eff29!important}' +
       '[data-ttt-deal]{background:#31204c!important;color:#f1ddff!important;outline:2px solid #bb89ff;border-radius:4px}' +
       '[data-ttt-deal^="NPC"]{background:#09382b!important;color:#acffda!important;outline-color:#39d899}' +
       '[data-ttt-deal^="Export"]{background:#102f52!important;color:#d4ecff!important;outline-color:#62bdff}' +
