@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.3.3
-// @description  Manage TTT scripts, reminders and price highlights. Torn PDA uses its configured key for public NPC prices from Torn.
+// @version      0.3.4
+// @description  Manage TTT scripts, reminders and price highlights. Torn PDA uses its configured key for public NPC and Export prices from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
 // @match        https://torn.com/*

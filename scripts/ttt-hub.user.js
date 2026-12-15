@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.3.3
-// @description  Manage TTT scripts, reminders and price highlights. Torn PDA uses its configured key for public NPC prices from Torn.
+// @version      0.3.4
+// @description  Manage TTT scripts, reminders and price highlights. Torn PDA uses its configured key for public NPC and Export prices from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
 // @match        https://torn.com/*
@@ -43,7 +43,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.3.3';
+  const VERSION = '0.3.4';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -145,6 +145,12 @@
   // branch speaks these events. Never expose the manager's general storage to a page.
   const PREF = 'ttt.hub.companion.v1';
   const ITEMS = 'ttt.hub.items.v1';
+  const destinations = new Set(['Mexico', 'Hawaii', 'South Africa', 'Japan', 'China', 'Argentina',
+    'Switzerland', 'Canada', 'United Kingdom', 'UAE', 'Cayman Islands']);
+  const countriesByName = new Map(Array.from(destinations, country => [country.toLowerCase(), country]));
+  countriesByName.set('united arab emirates', 'UAE');
+  const validExport = item => destinations.has(item?.exportCountry) && positive(item.exportSell);
+  const hasQuotes = item => positive(item.sell) || validExport(item);
   const TODAY = 'ttt.hub.daily.v1';
   const MUTED = 'ttt.hub.dismissed.v1';
   const dayKey = () => new Date().toISOString().slice(0, 10);
@@ -182,7 +188,10 @@
       if (!timestamp(data.updatedAt) || !Array.isArray(data.items) || data.items.length > 10000 ||
           data.updatedAt <= (load(ITEMS, null)?.updatedAt || 0)) return;
       const items = data.items.filter(i => itemId(i?.id) && typeof i.name === 'string')
-        .map(i => ({ id: Number(i.id), name: cleanText(i.name, 100), sell: positive(i.sell) ? i.sell : 0 }));
+        .map(i => ({
+          id: Number(i.id), name: cleanText(i.name, 100), sell: positive(i.sell) ? i.sell : 0,
+          exportSell: validExport(i) ? i.exportSell : 0, exportCountry: validExport(i) ? i.exportCountry : ''
+        }));
       if (items.length) save(ITEMS, { updatedAt: data.updatedAt, items });
     });
     receive('daily', data => {
@@ -222,7 +231,7 @@
   // URLs, DOM events and the Dashboard. Only request Torn's public item list.
   const pdaKey = '###PDA-APIKEY###';
   const pdaAccess = /^[a-zA-Z0-9]{16}$/.test(pdaKey);
-  const hasPayouts = () => catalogueData.items?.some(i => positive(i.sell));
+  const hasPayouts = () => catalogueData.items?.some(hasQuotes);
   let loadingPrices = false, priceMessage = '', retryAt = 0;
   function shopItems(items) {
     if (!Array.isArray(items)) return [];
@@ -230,13 +239,20 @@
     for (const item of items) {
       if (!itemId(item?.id) || typeof item.name !== 'string') continue;
       const value = item.value || {};
-      let sell = 0;
+      let sell = 0, exportSell = 0, exportCountry = '';
       if (Array.isArray(value.shops)) {
         for (const shop of value.shops) {
-          if (shop?.country === 'Torn' && positive(shop.sell_price)) sell = Math.max(sell, shop.sell_price);
+          if (!positive(shop?.sell_price)) continue;
+          if (shop.country === 'Torn') sell = Math.max(sell, shop.sell_price);
+          else if (shop.sell_price > exportSell) {
+            const country = countriesByName.get(String(shop.country).trim().toLowerCase());
+            if (!country) continue;
+            exportSell = shop.sell_price;
+            exportCountry = country;
+          }
         }
       } else if (positive(value.sell_price)) sell = value.sell_price;
-      result.push({ id: Number(item.id), name: cleanText(item.name, 100), sell });
+      result.push({ id: Number(item.id), name: cleanText(item.name, 100), sell, exportSell, exportCountry });
     }
     return result;
   }
@@ -250,7 +266,7 @@
   }
   async function refreshPrices(force = false) {
     if (!pdaAccess || loadingPrices || Date.now() < retryAt) return;
-    if (!force && hasPayouts() && Date.now() - catalogueData.updatedAt < 86400000) return;
+    if (!force && catalogueData.items?.[0]?.exportSell !== undefined && hasPayouts() && Date.now() - catalogueData.updatedAt < 86400000) return;
     loadingPrices = true;
     retryAt = Date.now() + 60000;
     try {
@@ -259,7 +275,7 @@
       });
       const data = await response.json();
       const items = shopItems(data?.items);
-      if (!response.ok || !items.some(i => i.sell)) throw new Error();
+      if (!response.ok || !items.some(hasQuotes)) throw new Error();
       const next = { updatedAt: Date.now(), items };
       save(ITEMS, next);
       useCatalog(next);
@@ -274,10 +290,10 @@
     if (priceMessage) return priceMessage;
     if (loadingPrices) return 'Loading Torn shop prices…';
     if (hasPayouts()) return catalogueData.items.filter(i => i.sell > 0).length +
-      ' NPC prices · ' + new Date(catalogueData.updatedAt).toLocaleDateString();
+      ' NPC · ' + catalogueData.items.filter(validExport).length + ' Export · ' + new Date(catalogueData.updatedAt).toLocaleDateString();
     if (pdaAccess) return 'Open the Item Market or a bazaar to load shop prices.';
-    if (IS_PDA) return 'No NPC prices. Set a Torn key in PDA and reload this tab.';
-    return 'Open the Hub dashboard and connect a Torn key to load NPC prices.';
+    if (IS_PDA) return 'No shop prices. Set a Torn key in PDA and reload this tab.';
+    return 'Open the Hub dashboard and connect a Torn key to load shop prices.';
   }
 
   function updatePrefs(changes) {
@@ -315,9 +331,13 @@
   const money = n => '$' + n.toLocaleString('en-US');
   function deal(id, unit) {
     if (!positive(unit) || !itemId(id)) return '';
-    const sell = prices.get(Number(id))?.sell;
+    const item = prices.get(Number(id));
+    const sell = item?.sell;
     const target = prefs.targets[id];
     const labels = [];
+    if (prefs.npc && validExport(item) && unit < item.exportSell) {
+      labels.push('Export ' + item.exportCountry + ' ' + money(item.exportSell) + ' · +' + money(item.exportSell - unit));
+    }
     if (prefs.npc && unit < sell) labels.push('NPC ' + money(sell) + ' · +' + money(sell - unit));
     if (unit < target) labels.push('Target ' + money(target));
     return labels.join(' / ');
@@ -395,6 +415,7 @@
     document.head.append(el('style', { text:
       '[data-ttt-deal]{background:#31204c!important;color:#f1ddff!important;outline:2px solid #bb89ff;border-radius:4px}' +
       '[data-ttt-deal^="NPC"]{background:#09382b!important;color:#acffda!important;outline-color:#39d899}' +
+      '[data-ttt-deal^="Export"]{background:#102f52!important;color:#d4ecff!important;outline-color:#62bdff}' +
       '[data-ttt-deal]::after{content:attr(data-ttt-deal);display:block;font:600 11px/1.3 system-ui;white-space:normal;pointer-events:none}'
     }));
     observer = new MutationObserver(scheduleScan);
@@ -418,14 +439,15 @@
       el('h3', { text: 'TTT Hub · Companion' }),
       el('a', { class: 'act primary', href: companionUrl, target: '_blank', rel: 'noopener', text: 'Open Hub dashboard ↗' }),
       note(priceStatus()),
-      pdaAccess ? el('button', { class: 'act', type: 'button', text: 'Refresh NPC prices', onclick: () => {
+      pdaAccess ? el('button', { class: 'act', type: 'button', text: 'Refresh shop prices', onclick: () => {
         if (Date.now() < retryAt) { priceMessage = 'Please wait a minute between price checks.'; scheduleRender(); return; }
         priceMessage = ''; refreshPrices(true); scheduleRender();
       } }) : null,
       !hasGM ? note('Settings on this device are local to Torn.') : null,
       check(prefs.prayer, 'Prayer reminder', prayer => updatePrefs({ prayer })),
       check(prefs.shops, 'City shop buy reminder', shops => updatePrefs({ shops })),
-      check(prefs.npc, 'Highlight below NPC sell price', npc => updatePrefs({ npc })),
+      check(prefs.npc, 'Highlight NPC and Export deals', npc => updatePrefs({ npc })),
+      note('Green for Torn shops. Blue for exports to the best overseas buyer. Gains are per item before travel costs.'),
       el('h3', { text: 'Standard sale prices' }),
       note('Highlight lower unit prices in the Item Market and bazaars.')
     ];
