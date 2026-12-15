@@ -1,12 +1,13 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.3.0
+// @version      0.3.1
 // @description  Manage TTT scripts, daily reminders and Item Market and bazaar price highlights with the TTT Dashboard.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
 // @match        https://torn.com/*
 // @match        https://torn.euphoric.live/*
+// @match        https://that-torn-tool.onrender.com/*
 // @include      http://127.0.0.1:3003/*
 // @updateURL     https://euphoricau.github.io/ttt-scripts-downloads/scripts/ttt-hub.meta.js
 // @downloadURL   https://euphoricau.github.io/ttt-scripts-downloads/scripts/ttt-hub.user.js
@@ -43,10 +44,10 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.3.0';
+  const VERSION = '0.3.1';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
-  const DASHBOARD_URL = 'https://torn.euphoric.live/';
+  const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
   const DONATE_URL = 'https://www.torn.com/profiles.php?XID=4527535';
   const SELF_ID = 'ttt-hub';
   const SETTINGS_KEY = 'ttt.hub.settings.v1';
@@ -197,7 +198,7 @@
     reply();
   }
 
-  if (['https://torn.euphoric.live', 'http://127.0.0.1:3003'].includes(location.origin)) {
+  if (['https://that-torn-tool.onrender.com', 'https://torn.euphoric.live', 'http://127.0.0.1:3003'].includes(location.origin)) {
     bridge();
     return;
   }

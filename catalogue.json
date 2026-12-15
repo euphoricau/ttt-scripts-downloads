@@ -4,7 +4,7 @@
       "id": "ttt-hub",
       "name": "TTT Hub",
       "description": "Manage TTT scripts, daily reminders and Item Market and bazaar price highlights with the TTT Dashboard.",
-      "version": "0.3.0",
+      "version": "0.3.1",
       "tags": [
         "tampermonkey",
         "beta"
