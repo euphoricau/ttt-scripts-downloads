@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.3.4
+// @version      0.3.5
 // @description  Manage TTT scripts, reminders and price highlights. Torn PDA uses its configured key for public NPC and Export prices from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -43,7 +43,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.3.4';
+  const VERSION = '0.3.5';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -336,7 +336,7 @@
     const target = prefs.targets[id];
     const labels = [];
     if (prefs.npc && validExport(item) && unit < item.exportSell) {
-      labels.push('Export ' + item.exportCountry + ' ' + money(item.exportSell) + ' · +' + money(item.exportSell - unit));
+      labels.push('Export ' + money(item.exportSell) + ' · +' + money(item.exportSell - unit));
     }
     if (prefs.npc && unit < sell) labels.push('NPC ' + money(sell) + ' · +' + money(sell - unit));
     if (unit < target) labels.push('Target ' + money(target));
@@ -447,7 +447,7 @@
       check(prefs.prayer, 'Prayer reminder', prayer => updatePrefs({ prayer })),
       check(prefs.shops, 'City shop buy reminder', shops => updatePrefs({ shops })),
       check(prefs.npc, 'Highlight NPC and Export deals', npc => updatePrefs({ npc })),
-      note('Green for Torn shops. Blue for exports to the best overseas buyer. Gains are per item before travel costs.'),
+      note('Green for Torn shops. Blue for the best overseas payout. Gains are per item before travel costs.'),
       el('h3', { text: 'Standard sale prices' }),
       note('Highlight lower unit prices in the Item Market and bazaars.')
     ];
