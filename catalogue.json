@@ -3,8 +3,8 @@
     {
       "id": "ttt-hub",
       "name": "TTT Hub",
-      "description": "One TTT button for your TTT scripts: open them, find new ones, and see TTT service notices.",
-      "version": "0.2.0",
+      "description": "Manage TTT scripts, daily reminders and Item Market and bazaar price highlights with the TTT Dashboard.",
+      "version": "0.3.0",
       "tags": [
         "tampermonkey",
         "beta"

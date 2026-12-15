@@ -1,11 +1,13 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.2.0
-// @description  One TTT button for your TTT scripts: open them, find new ones, and see TTT service notices.
+// @version      0.3.0
+// @description  Manage TTT scripts, daily reminders and Item Market and bazaar price highlights with the TTT Dashboard.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
 // @match        https://torn.com/*
+// @match        https://torn.euphoric.live/*
+// @include      http://127.0.0.1:3003/*
 // @updateURL     https://euphoricau.github.io/ttt-scripts-downloads/scripts/ttt-hub.meta.js
 // @downloadURL   https://euphoricau.github.io/ttt-scripts-downloads/scripts/ttt-hub.user.js
 // @run-at       document-start
@@ -41,7 +43,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.2.0';
+  const VERSION = '0.3.0';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://torn.euphoric.live/';
@@ -139,6 +141,244 @@
   const cleanText = (value, max) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
   const validId = (id) => typeof id === 'string' && /^[a-z0-9][a-z0-9-]{0,47}$/.test(id);
   const httpsUrl = (value) => { try { const url = new URL(value); return url.protocol === 'https:' || BASE_URL.startsWith('http://127.0.0.1') ? url.href : ''; } catch (_) { return ''; } };
+  // Companion data lives in a separate, narrowly scoped store. Only the Dashboard
+  // branch speaks these events. Never expose the manager's general storage to a page.
+  const PREF = 'ttt.hub.companion.v1';
+  const ITEMS = 'ttt.hub.items.v1';
+  const TODAY = 'ttt.hub.daily.v1';
+  const MUTED = 'ttt.hub.dismissed.v1';
+  const dayKey = () => new Date().toISOString().slice(0, 10);
+  const positive = n => Number.isSafeInteger(n) && n > 0;
+  const itemId = id => /^[1-9]\d{0,15}$/.test(String(id)) && positive(Number(id));
+  const timestamp = n => Number.isSafeInteger(n) && n >= 0 && n <= Date.now() + 60000;
+  function preferences(data) {
+    if (!timestamp(data?.updatedAt) || !['prayer', 'shops', 'npc'].every(k => typeof data[k] === 'boolean')
+      || !data.targets || typeof data.targets !== 'object' || Array.isArray(data.targets)) return null;
+    const entries = Object.entries(data.targets);
+    if (entries.length > 200 || entries.some(([id, price]) => !itemId(id) || !positive(price))) return null;
+    const { updatedAt, prayer, shops, npc } = data;
+    return { updatedAt, prayer, shops, npc, targets: Object.fromEntries(entries) };
+  }
+  const readPrefs = () => preferences(load(PREF, null)) ||
+    { updatedAt: 0, prayer: false, shops: false, npc: true, targets: {} };
+
+  function bridge() {
+    if (!hasGM) return;
+    const reply = () => send('ttt-hub:state', { version: 1, settings: readPrefs() });
+    const receive = (type, fn) => document.addEventListener('ttt-hub:' + type, event => {
+      const data = parseDetail(event.detail);
+      if (data) fn(data);
+    });
+    document.addEventListener('ttt-hub:pull', reply);
+    onRemoteChange(PREF, reply);
+    receive('save', data => {
+      const next = preferences(data);
+      if (next && next.updatedAt >= readPrefs().updatedAt) {
+        save(PREF, next);
+        if (readPrefs().updatedAt === next.updatedAt) reply();
+      }
+    });
+    receive('catalog', data => {
+      if (!timestamp(data.updatedAt) || !Array.isArray(data.items) || data.items.length > 10000 ||
+          data.updatedAt <= (load(ITEMS, null)?.updatedAt || 0)) return;
+      const items = data.items.filter(i => itemId(i?.id) && typeof i.name === 'string')
+        .map(i => ({ id: Number(i.id), name: cleanText(i.name, 100), sell: positive(i.sell) ? i.sell : 0 }));
+      if (items.length) save(ITEMS, { updatedAt: data.updatedAt, items });
+    });
+    receive('daily', data => {
+      if (data.day !== dayKey()) return;
+      const daily = {
+        day: data.day, prayed: typeof data.prayed === 'boolean' ? data.prayed : null,
+        buys: Number.isSafeInteger(data.buys) && data.buys >= 0 ? data.buys : null,
+        cap: positive(data.cap) ? data.cap : 100
+      };
+      if (JSON.stringify(load(TODAY, null)) !== JSON.stringify(daily)) save(TODAY, daily);
+    });
+    reply();
+  }
+
+  if (['https://torn.euphoric.live', 'http://127.0.0.1:3003'].includes(location.origin)) {
+    bridge();
+    return;
+  }
+  if (!['https://www.torn.com', 'https://torn.com'].includes(location.origin)) return;
+  let prefs = readPrefs();
+  let daily = load(TODAY, {});
+  let muted = load(MUTED, {});
+  let catalogueData = load(ITEMS, {});
+  let prices = new Map(catalogueData.items?.map(i => [i.id, i]));
+  let today = dayKey();
+  const companionUrl = (BASE_URL.startsWith('http://127.0.0.1:8765') ? 'http://127.0.0.1:3003/' : DASHBOARD_URL) + '#hub';
+  function updatePrefs(changes) {
+    const current = readPrefs();
+    prefs = { ...current, ...changes, updatedAt: Math.max(current.updatedAt + 1, Date.now()) };
+    save(PREF, prefs);
+    scheduleScan();
+    scheduleRender();
+  }
+  function reminders() {
+    const log = daily.day === today ? daily : {};
+    const hidden = muted.day === today ? muted : {};
+    const result = [];
+    if (prefs.prayer && !hidden.prayer && !log.prayed)
+      result.push(['prayer', log.prayed === false ? 'Prayer due today' : 'Check today’s prayer · no log yet']);
+    if (prefs.shops && !hidden.shops && (log.buys == null || log.buys < log.cap))
+      result.push(['shops', log.buys == null ? 'Check city shop buys · no log yet' : (log.cap - log.buys) + ' city shop buys left']);
+    return result;
+  }
+  function reminderRows() {
+    return reminders().map(([key, text]) => el('div', { class: 'row' },
+      el('div', { class: 'info' }, el('div', { class: 'name', text }),
+        el('div', { class: 'desc', text: 'Resets at midnight TCT' })),
+      el('button', { class: 'act', type: 'button', text: 'Dismiss today', onclick: () => {
+        const last = load(MUTED, {});
+        muted = { ...(last.day === today ? last : {}), day: today, [key]: true };
+        save(MUTED, muted);
+        scheduleRender();
+      } })));
+  }
+
+  // Mark unit prices without editing Torn's text, inputs or click handlers.
+  const rows = '[class*="sellerRow"], [class*="itemRow"], [class*="bazaarItem"], [class*="itemCard"], li[data-item], [class*="item___"], [class*="row___"], .items-list > li, [data-item-id], [data-itemid]';
+  const priceSelector = '[data-unit-price], .price, [class*="price___"], [class*="priceMobile___"], [class*="priceContainer"], [class*="unitPrice"]';
+  const money = n => '$' + n.toLocaleString('en-US');
+  function deal(id, unit) {
+    if (!positive(unit) || !itemId(id)) return '';
+    const sell = prices.get(Number(id))?.sell;
+    const target = prefs.targets[id];
+    const labels = [];
+    if (prefs.npc && unit < sell) labels.push('NPC ' + money(sell) + ' · +' + money(sell - unit));
+    if (unit < target) labels.push('Target ' + money(target));
+    return labels.join(' / ');
+  }
+  function rowId(row) {
+    const direct = row.dataset.itemId || row.dataset.itemid || row.dataset.item;
+    if (itemId(direct)) return direct;
+    const ids = new Set();
+    for (const child of row.querySelectorAll('[data-item-id],[data-itemid],img[src*="/items/"]')) {
+      const id = child.getAttribute('data-item-id') || child.getAttribute('data-itemid') ||
+        child.src?.match(/\/items\/(\d+)(?:\/|\.|$)/)?.[1];
+      if (itemId(id)) ids.add(id);
+    }
+    if (ids.size > 1) return false;
+    return ids.size ? [...ids][0] : null;
+  }
+  function listingId(node, selected) {
+    // Nested price cells can be inside a layout row. Look for the item card
+    // around it before falling back to a single-item market URL.
+    let seller = false;
+    for (let row = node.closest(rows); row; row = row.parentElement?.closest(rows)) {
+      const id = rowId(row);
+      if (id !== null) return id;
+      seller ||= row.matches('[class*="sellerRow"]');
+    }
+    return seller && selected;
+  }
+  function unitPrice(node) {
+    const raw = node.getAttribute('data-unit-price') || node.textContent.trim();
+    if (!/^\$?\s*(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(raw)) return 0;
+    return Number(raw.replace(/[$,\s]/g, ''));
+  }
+  const marked = new Set();
+  let scanTimer, observer;
+  function scan() {
+    scanTimer = null;
+    const market = /[?&]sid=itemmarket(?:&|$)/i.test(location.search) && !/view=(?:add|sell|manage)/i.test(location.hash);
+    const bazaar = location.pathname === '/bazaar.php' && !/add|manage|edit/i.test(location.hash);
+    const found = new Set();
+    if ((market || bazaar) && (Object.keys(prefs.targets).length || (prefs.npc && prices.size))) {
+      observer.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true,
+        attributeFilter: ['src', 'data-item', 'data-item-id', 'data-itemid', 'data-unit-price'] });
+      const selected = location.href.match(/[?&#/]itemID=(\d+)(?:[&#/]|$)/i)?.[1];
+      for (const node of document.querySelectorAll(priceSelector)) {
+        if (node.matches('input,button') || node.querySelector('input,button,' + priceSelector)) continue;
+        const id = listingId(node, market && selected);
+        if (!id) continue;
+
+        const label = deal(id, unitPrice(node));
+        if (!label) continue;
+        found.add(node);
+        if (node.dataset.tttDeal !== label) node.dataset.tttDeal = label;
+      }
+    } else observer.disconnect();
+    for (const old of marked) if (!found.has(old)) delete old.dataset.tttDeal;
+    marked.clear();
+    for (const node of found) marked.add(node);
+  }
+  function scheduleScan() {
+    if (!scanTimer) scanTimer = setTimeout(scan, 150);
+  }
+  function startCompanion() {
+    document.head.append(el('style', { text:
+      '[data-ttt-deal]{background:#31204c!important;color:#f1ddff!important;outline:2px solid #bb89ff;border-radius:4px}' +
+      '[data-ttt-deal^="NPC"]{background:#09382b!important;color:#acffda!important;outline-color:#39d899}' +
+      '[data-ttt-deal]::after{content:attr(data-ttt-deal);display:block;font:600 11px/1.3 system-ui;white-space:normal;pointer-events:none}'
+    }));
+    observer = new MutationObserver(scheduleScan);
+    scan();
+    addEventListener('hashchange', scheduleScan);
+    addEventListener('popstate', scheduleScan);
+    onRemoteChange(PREF, () => { prefs = readPrefs(); scheduleScan(); scheduleRender(); });
+    onRemoteChange(ITEMS, () => {
+      catalogueData = load(ITEMS, {});
+      prices = new Map(catalogueData.items?.map(i => [i.id, i]));
+      scheduleScan();
+      scheduleRender();
+    });
+    onRemoteChange(TODAY, () => { daily = load(TODAY, {}); scheduleRender(); });
+    onRemoteChange(MUTED, () => { muted = load(MUTED, {}); scheduleRender(); });
+    let url = location.href;
+    setInterval(() => {
+      if (url !== location.href) { url = location.href; scheduleScan(); }
+      if (today !== dayKey()) { today = dayKey(); scheduleRender(); }
+    }, 3000);
+  }
+
+  function companionControls(check) {
+    const note = text => el('p', { class: 'small muted', text });
+    const nodes = [
+      el('h3', { text: 'TTT Hub · Companion' }),
+      el('a', { class: 'act primary', href: companionUrl, target: '_blank', rel: 'noopener', text: 'Open Hub dashboard ↗' }),
+      note(!hasGM ? 'Local only. Dashboard sync needs userscript storage.' : prices.size
+        ? prices.size + (prices.size === 1 ? ' item' : ' items') + ' synced · ' + new Date(catalogueData.updatedAt).toLocaleDateString()
+        : 'Connect the dashboard to load NPC sell prices.'),
+      check(prefs.prayer, 'Prayer reminder', prayer => updatePrefs({ prayer })),
+      check(prefs.shops, 'City shop buy reminder', shops => updatePrefs({ shops })),
+      check(prefs.npc, 'Highlight below NPC sell price', npc => updatePrefs({ npc })),
+      el('h3', { text: 'Standard sale prices' }),
+      note('Highlight lower unit prices in the Item Market and bazaars.')
+    ];
+    const field = (placeholder, max) => el('input', { type: 'text', placeholder, 'aria-label': placeholder,
+      inputmode: 'numeric', maxlength: max, required: true });
+    const id = field('Item ID', 16), price = field('Sale price $', 22);
+    const error = el('div', { role: 'alert', class: 'small' });
+    const form = el('form', { class: 'target', onsubmit: e => {
+      e.preventDefault();
+      const key = id.value.trim(), value = Number(price.value.replace(/[$, ]/g, ''));
+      const targets = readPrefs().targets;
+      if (!itemId(key) || !positive(value) || !/^\$?(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(price.value.trim())) {
+        error.textContent = 'Enter an item ID and a positive whole-dollar price.';
+      } else if (!targets[key] && Object.keys(targets).length >= 200) {
+        error.textContent = 'Remove a target first. The limit is 200.';
+      } else updatePrefs({ targets: { ...targets, [key]: value } });
+    } }, id, price, el('button', { class: 'act', type: 'submit', text: 'Save' }));
+    nodes.push(form, error);
+    for (const [key, value] of Object.entries(prefs.targets)) {
+      const name = prices.get(Number(key))?.name || 'Item #' + key;
+      nodes.push(el('div', { class: 'row' },
+        el('div', { class: 'info' }, el('div', { class: 'name', text: name }), money(value)),
+        el('button', { class: 'act', text: 'Edit', onclick: () => {
+          id.value = key; price.value = value; price.focus(); price.select();
+        } }),
+        el('button', { class: 'act', text: 'Remove', onclick: () => {
+          const targets = readPrefs().targets;
+          delete targets[key];
+          updatePrefs({ targets });
+        } })));
+    }
+    return nodes;
+  }
+
   function newerVersion(a, b) {
     const pa = String(a).split('.').map(Number), pb = String(b).split('.').map(Number);
     for (let i = 0; i < 3; i += 1) if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0);
@@ -457,6 +697,8 @@
     .notice .text { white-space: pre-line; margin-top: 4px; }
     .x { border: 0; background: none; color: var(--muted); font: inherit; font-size: 16px; line-height: 1; cursor: pointer; padding: 2px 4px; }
     .x:hover { color: var(--text); }
+    .target { display:grid; grid-template-columns: 1fr 1.4fr auto; gap:5px; margin-bottom:8px; }
+    .target input { min-width:0; font:inherit; background:var(--surface); color:var(--text); border:1px solid var(--line-strong); border-radius:8px; padding:6px; }
     .choice { display: flex; align-items: center; gap: 8px; min-height: 32px; cursor: pointer; }
     .choice input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
     .swatch { width: 18px; height: 18px; border-radius: 5px; border: 1px solid var(--line-strong); flex: 0 0 auto; }
@@ -603,7 +845,7 @@
 
     const unread = unreadNotices();
     const scriptBadges = [...scripts.values()].reduce((sum, script) => sum + script.badge, 0);
-    const total = unread.length + scriptBadges;
+    const total = unread.length + scriptBadges + reminders().length;
     hub.dataset.theme = settings.theme;
     button.querySelector('.count')?.remove();
     if (total) {
@@ -649,7 +891,7 @@
       onclick: () => openPanel(id),
     }, label, count ? el('span', { class: 'n', text: String(count) }) : null);
     return el('div', { class: 'tabs', role: 'tablist' },
-      tab('scripts', 'Scripts'), tab('notices', 'Notices', unread), tab('settings', 'Settings'));
+      tab('scripts', 'Scripts', reminders().length), tab('notices', 'Notices', unread), tab('settings', 'Settings'));
   }
 
   function renderBody() {
@@ -668,7 +910,7 @@
     const installed = [...scripts.values()].sort((a, b) => a.name.localeCompare(b.name));
     const more = catalogue.scripts.filter((item) => item.id !== SELF_ID && !scripts.has(item.id));
     const hubRelease = byId.get(SELF_ID);
-    const nodes = [];
+    const nodes = reminderRows();
 
     nodes.push(el('div', { class: 'row' },
       (() => { const icon = el('div', { class: 'icon brand-tile' }); icon.innerHTML = TTT_MARK; return icon; })(),
@@ -774,6 +1016,7 @@
       el('input', { type: 'checkbox', checked, onchange: (event) => onchange(event.target.checked) }), label);
 
     const nodes = [
+      ...companionControls(check),
       el('h3', { text: 'Theme' }),
       ...Object.keys(THEMES).map(themeChoice),
       el('h3', { text: 'Button position' }),
@@ -811,6 +1054,7 @@
 
   // ---- Start ----
   function start() {
+    startCompanion();
     buildUI();
     // Torn sometimes rebuilds the page body; put the button back if it goes.
     setInterval(buildUI, 3000);
