@@ -3,8 +3,8 @@
     {
       "id": "ttt-hub",
       "name": "TTT Hub",
-      "description": "Manage TTT scripts, daily reminders and Item Market and bazaar price highlights with the TTT Dashboard.",
-      "version": "0.3.2",
+      "description": "Manage TTT scripts, reminders and price highlights. Torn PDA uses its configured key for public NPC prices from Torn.",
+      "version": "0.3.3",
       "tags": [
         "tampermonkey",
         "beta"

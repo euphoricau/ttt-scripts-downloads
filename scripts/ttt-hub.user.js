@@ -1,12 +1,11 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.3.2
-// @description  Manage TTT scripts, daily reminders and Item Market and bazaar price highlights with the TTT Dashboard.
+// @version      0.3.3
+// @description  Manage TTT scripts, reminders and price highlights. Torn PDA uses its configured key for public NPC prices from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
 // @match        https://torn.com/*
-// @match        https://torn.euphoric.live/*
 // @match        https://that-torn-tool.onrender.com/*
 // @include      http://127.0.0.1:3003/*
 // @updateURL     https://euphoricau.github.io/ttt-scripts-downloads/scripts/ttt-hub.meta.js
@@ -44,7 +43,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.3.2';
+  const VERSION = '0.3.3';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -198,7 +197,7 @@
     reply();
   }
 
-  if (['https://that-torn-tool.onrender.com', 'https://torn.euphoric.live', 'http://127.0.0.1:3003'].includes(location.origin)) {
+  if (['https://that-torn-tool.onrender.com', 'http://127.0.0.1:3003'].includes(location.origin)) {
     bridge();
     return;
   }
@@ -208,8 +207,79 @@
   let muted = load(MUTED, {});
   let catalogueData = load(ITEMS, {});
   let prices = new Map(catalogueData.items?.map(i => [i.id, i]));
+  function nameIndex() {
+    const index = new Map();
+    for (const i of prices.values()) {
+      const name = i.name.trim().toLowerCase();
+      if (name) index.set(name, index.has(name) ? null : i.id);
+    }
+    return index;
+  }
+  let names = nameIndex();
   let today = dayKey();
   const companionUrl = (BASE_URL.startsWith('http://127.0.0.1:8765') ? 'http://127.0.0.1:3003/' : DASHBOARD_URL) + '#hub';
+  // Torn PDA injects this placeholder at runtime. Keep it out of storage,
+  // URLs, DOM events and the Dashboard. Only request Torn's public item list.
+  const pdaKey = '###PDA-APIKEY###';
+  const pdaAccess = /^[a-zA-Z0-9]{16}$/.test(pdaKey);
+  const hasPayouts = () => catalogueData.items?.some(i => positive(i.sell));
+  let loadingPrices = false, priceMessage = '', retryAt = 0;
+  function shopItems(items) {
+    if (!Array.isArray(items)) return [];
+    const result = [];
+    for (const item of items) {
+      if (!itemId(item?.id) || typeof item.name !== 'string') continue;
+      const value = item.value || {};
+      let sell = 0;
+      if (Array.isArray(value.shops)) {
+        for (const shop of value.shops) {
+          if (shop?.country === 'Torn' && positive(shop.sell_price)) sell = Math.max(sell, shop.sell_price);
+        }
+      } else if (positive(value.sell_price)) sell = value.sell_price;
+      result.push({ id: Number(item.id), name: cleanText(item.name, 100), sell });
+    }
+    return result;
+  }
+  function useCatalog(data) {
+    catalogueData = data;
+    prices = new Map(data.items?.map(i => [i.id, i]));
+    names = nameIndex();
+    priceMessage = '';
+    scheduleScan();
+    scheduleRender();
+  }
+  async function refreshPrices(force = false) {
+    if (!pdaAccess || loadingPrices || Date.now() < retryAt) return;
+    if (!force && hasPayouts() && Date.now() - catalogueData.updatedAt < 86400000) return;
+    loadingPrices = true;
+    retryAt = Date.now() + 60000;
+    try {
+      const response = await fetch('https://api.torn.com/v2/torn/items?comment=TTTHub', {
+        headers: { Authorization: 'ApiKey ' + pdaKey }, credentials: 'omit', redirect: 'error'
+      });
+      const data = await response.json();
+      const items = shopItems(data?.items);
+      if (!response.ok || !items.some(i => i.sell)) throw new Error();
+      const next = { updatedAt: Date.now(), items };
+      save(ITEMS, next);
+      useCatalog(next);
+    } catch {
+      priceMessage = 'Could not load Torn shop prices. Check your PDA key and retry in a minute.';
+    } finally {
+      loadingPrices = false;
+      scheduleRender();
+    }
+  }
+  function priceStatus() {
+    if (priceMessage) return priceMessage;
+    if (loadingPrices) return 'Loading Torn shop prices…';
+    if (hasPayouts()) return catalogueData.items.filter(i => i.sell > 0).length +
+      ' NPC prices · ' + new Date(catalogueData.updatedAt).toLocaleDateString();
+    if (pdaAccess) return 'Open the Item Market or a bazaar to load shop prices.';
+    if (IS_PDA) return 'No NPC prices. Set a Torn key in PDA and reload this tab.';
+    return 'Open the Hub dashboard and connect a Torn key to load NPC prices.';
+  }
+
   function updatePrefs(changes) {
     const current = readPrefs();
     prefs = { ...current, ...changes, updatedAt: Math.max(current.updatedAt + 1, Date.now()) };
@@ -240,8 +310,8 @@
   }
 
   // Mark unit prices without editing Torn's text, inputs or click handlers.
-  const rows = '[class*="sellerRow"], [class*="itemRow"], [class*="bazaarItem"], [class*="itemCard"], li[data-item], [class*="item___"], [class*="row___"], .items-list > li, [data-item-id], [data-itemid]';
-  const priceSelector = '[data-unit-price], .price, [class*="price___"], [class*="priceMobile___"], [class*="priceContainer"], [class*="unitPrice"]';
+  const rows = '[class*="sellerRow"], [class*="rowWrapper"], [class*="itemRow"], [class*="itemWrapper"], [class*="itemListing"], [class*="itemInfoWrapper"], [class*="bazaarItem"], [class*="itemCard"], li[data-item], [class*="item___"], [class*="row___"], .items-list > li, [data-item-id], [data-itemid]';
+  const priceSelector = '[data-unit-price], .price, [class*="priceAndTotal"] > span:first-of-type, [class*="itemPrice___"], [class*="priceValue"], [class*="price___"], [class*="priceMobile___"], [class*="priceContainer"], [class*="unitPrice"]';
   const money = n => '$' + n.toLocaleString('en-US');
   function deal(id, unit) {
     if (!positive(unit) || !itemId(id)) return '';
@@ -256,10 +326,22 @@
     const direct = row.dataset.itemId || row.dataset.itemid || row.dataset.item;
     if (itemId(direct)) return direct;
     const ids = new Set();
-    for (const child of row.querySelectorAll('[data-item-id],[data-itemid],img[src*="/items/"]')) {
-      const id = child.getAttribute('data-item-id') || child.getAttribute('data-itemid') ||
-        child.src?.match(/\/items\/(\d+)(?:\/|\.|$)/)?.[1];
+    for (const buy of row.querySelectorAll('[aria-label*="Buy item" i][aria-controls]')) {
+      const id = buy.getAttribute('aria-controls').split('-').pop();
       if (itemId(id)) ids.add(id);
+    }
+    for (const child of row.querySelectorAll('[data-item-id],[data-itemid],img[src*="/items/"],img[data-src*="/items/"]')) {
+      const id = child.getAttribute('data-item-id') || child.getAttribute('data-itemid') ||
+        (child.dataset.src || child.src)?.match(/\/items\/(\d+)(?:\/|\.|$)/)?.[1];
+      if (itemId(id)) ids.add(id);
+    }
+    if (!ids.size) {
+      const labels = row.querySelectorAll('img[alt], [class*="itemName"], [class*="name___"], .item-name');
+      for (const label of labels) {
+        const name = (label.alt || label.textContent).trim().toLowerCase();
+        const id = names.get(name);
+        if (id) ids.add(String(id));
+      }
     }
     if (ids.size > 1) return false;
     return ids.size ? [...ids][0] : null;
@@ -276,7 +358,7 @@
     return seller && selected;
   }
   function unitPrice(node) {
-    const raw = node.getAttribute('data-unit-price') || node.textContent.trim();
+    const raw = node.getAttribute('data-unit-price') || node.textContent.trim().replace(/^price\s*:?\s*/i, '').replace(/\s*(?:each|per item)$/i, '');
     if (!/^\$?\s*(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(raw)) return 0;
     return Number(raw.replace(/[$,\s]/g, ''));
   }
@@ -285,17 +367,17 @@
   function scan() {
     scanTimer = null;
     const market = /[?&]sid=itemmarket(?:&|$)/i.test(location.search) && !/view=(?:add|sell|manage)/i.test(location.hash);
-    const bazaar = location.pathname === '/bazaar.php' && !/add|manage|edit/i.test(location.hash);
+    const bazaar = (location.pathname === '/bazaar.php' || /[?&]sid=bazaar(?:&|$)/i.test(location.search)) && !/add|manage|edit/i.test(location.hash);
+    if ((market || bazaar) && prefs.npc) refreshPrices();
     const found = new Set();
     if ((market || bazaar) && (Object.keys(prefs.targets).length || (prefs.npc && prices.size))) {
       observer.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true,
-        attributeFilter: ['src', 'data-item', 'data-item-id', 'data-itemid', 'data-unit-price'] });
+        attributeFilter: ['src', 'data-src', 'aria-controls', 'alt', 'data-item', 'data-item-id', 'data-itemid', 'data-unit-price'] });
       const selected = location.href.match(/[?&#/]itemID=(\d+)(?:[&#/]|$)/i)?.[1];
       for (const node of document.querySelectorAll(priceSelector)) {
-        if (node.matches('input,button') || node.querySelector('input,button,' + priceSelector)) continue;
+        if (node.matches('input') || node.querySelector('input,' + priceSelector)) continue;
         const id = listingId(node, market && selected);
         if (!id) continue;
-
         const label = deal(id, unitPrice(node));
         if (!label) continue;
         found.add(node);
@@ -320,12 +402,7 @@
     addEventListener('hashchange', scheduleScan);
     addEventListener('popstate', scheduleScan);
     onRemoteChange(PREF, () => { prefs = readPrefs(); scheduleScan(); scheduleRender(); });
-    onRemoteChange(ITEMS, () => {
-      catalogueData = load(ITEMS, {});
-      prices = new Map(catalogueData.items?.map(i => [i.id, i]));
-      scheduleScan();
-      scheduleRender();
-    });
+    onRemoteChange(ITEMS, () => useCatalog(load(ITEMS, {})));
     onRemoteChange(TODAY, () => { daily = load(TODAY, {}); scheduleRender(); });
     onRemoteChange(MUTED, () => { muted = load(MUTED, {}); scheduleRender(); });
     let url = location.href;
@@ -340,9 +417,12 @@
     const nodes = [
       el('h3', { text: 'TTT Hub · Companion' }),
       el('a', { class: 'act primary', href: companionUrl, target: '_blank', rel: 'noopener', text: 'Open Hub dashboard ↗' }),
-      note(!hasGM ? 'Local only. Dashboard sync needs userscript storage.' : prices.size
-        ? prices.size + (prices.size === 1 ? ' item' : ' items') + ' synced · ' + new Date(catalogueData.updatedAt).toLocaleDateString()
-        : 'Connect the dashboard to load NPC sell prices.'),
+      note(priceStatus()),
+      pdaAccess ? el('button', { class: 'act', type: 'button', text: 'Refresh NPC prices', onclick: () => {
+        if (Date.now() < retryAt) { priceMessage = 'Please wait a minute between price checks.'; scheduleRender(); return; }
+        priceMessage = ''; refreshPrices(true); scheduleRender();
+      } }) : null,
+      !hasGM ? note('Settings on this device are local to Torn.') : null,
       check(prefs.prayer, 'Prayer reminder', prayer => updatePrefs({ prayer })),
       check(prefs.shops, 'City shop buy reminder', shops => updatePrefs({ shops })),
       check(prefs.npc, 'Highlight below NPC sell price', npc => updatePrefs({ npc })),

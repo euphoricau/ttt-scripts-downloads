@@ -1,12 +1,11 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.3.2
-// @description  Manage TTT scripts, daily reminders and Item Market and bazaar price highlights with the TTT Dashboard.
+// @version      0.3.3
+// @description  Manage TTT scripts, reminders and price highlights. Torn PDA uses its configured key for public NPC prices from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
 // @match        https://torn.com/*
-// @match        https://torn.euphoric.live/*
 // @match        https://that-torn-tool.onrender.com/*
 // @include      http://127.0.0.1:3003/*
 // @updateURL     https://euphoricau.github.io/ttt-scripts-downloads/scripts/ttt-hub.meta.js
