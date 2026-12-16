@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.8.2
+// @version      0.9.0
 // @description  TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -45,7 +45,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.8.2';
+  const VERSION = '0.9.0';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -723,7 +723,7 @@
       labels.push('Export ' + money(item.exportSell) + ' · +' + money(item.exportSell - unit));
     }
     if (prefs.npc && unit < sell) labels.push('NPC ' + money(sell) + ' · +' + money(sell - unit));
-    if (unit < target) labels.push('Target ' + money(target));
+    if (unit < target) labels.push('Buy ceiling ' + money(target));
     return labels.join(' / ');
   }
   function rowId(row) {
@@ -1140,7 +1140,7 @@
           onclick: () => { const { token, playerId } = pendingLink; connectRun(() => finishLink(token, playerId)); } }),
         el('button', { class: 'act', type: 'button', text: 'Cancel', disabled: connectBusy, onclick: () => connectRun(cancelLink) }));
     } else if (!c.token) {
-      nodes.push(note('Sync reminders, highlights, price targets and pricing rules with ' + CONNECT_URL + '.'),
+      nodes.push(note('Sync reminders, highlights, buy ceilings and sell prices with ' + CONNECT_URL + '.'),
         el('p', { class: 'small', text: 'Choosing Sync preferences sends your Torn API key once, through TTT Connect, to Account Manager to verify your Torn account. ' +
           'The key is never saved by the Hub or on the server, and nothing is sent until you choose it. Anyone with a valid key for your player can access these preferences.' }));
       const busy = connectBusy ? 'Verifying…' : 'Sync preferences';
@@ -1187,12 +1187,12 @@
       check(prefs.shops, 'City shop buy reminder', shops => updatePrefs({ shops })),
       check(prefs.npc, 'Highlight NPC and Export deals', npc => updatePrefs({ npc })),
       note('Green for Torn shops. Blue for the best overseas payout. Gains are per item before travel costs.'),
-      el('h3', { text: 'Standard sale prices' }),
-      note('Highlight lower unit prices in the Item Market and bazaars.')
+      el('h3', { text: 'Buy ceilings' }),
+      note('Flag listings below this unit price in the Item Market and bazaars. Also editable in Dashboard > Finance > Pricing.')
     ];
     const field = (placeholder, max) => el('input', { type: 'text', placeholder, 'aria-label': placeholder,
       inputmode: 'numeric', maxlength: max, required: true });
-    const id = field('Item ID', 16), price = field('Sale price $', 22);
+    const id = field('Item ID', 16), price = field('Buy ceiling $', 22);
     const error = el('div', { role: 'alert', class: 'small' });
     const form = el('form', { class: 'target', onsubmit: e => {
       e.preventDefault();
@@ -1201,7 +1201,7 @@
       if (!itemId(key) || !positive(value) || !/^\$?(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(price.value.trim())) {
         error.textContent = 'Enter an item ID and a positive whole-dollar price.';
       } else if (!targets[key] && Object.keys(targets).length >= 200) {
-        error.textContent = 'Remove a target first. The limit is 200.';
+        error.textContent = 'Remove a buy ceiling first. The limit is 200.';
       } else updatePrefs({ targets: { ...targets, [key]: value } });
     } }, id, price, el('button', { class: 'act', type: 'submit', text: 'Save' }));
     nodes.push(form, error);
