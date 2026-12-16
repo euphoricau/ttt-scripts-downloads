@@ -3,8 +3,8 @@
     {
       "id": "ttt-hub",
       "name": "TTT Hub",
-      "description": "Manage TTT scripts, reminders and price highlights. Torn PDA uses its configured key for public NPC and Export prices from Torn.",
-      "version": "0.3.6",
+      "description": "View TTT notices, daily reminders and price highlights. Torn PDA uses its configured key for public NPC and Export prices from Torn.",
+      "version": "0.6.0",
       "tags": [
         "tampermonkey",
         "beta"

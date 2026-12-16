@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.3.6
-// @description  Manage TTT scripts, reminders and price highlights. Torn PDA uses its configured key for public NPC and Export prices from Torn.
+// @version      0.6.0
+// @description  View TTT notices, daily reminders and price highlights. Torn PDA uses its configured key for public NPC and Export prices from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
 // @match        https://torn.com/*
@@ -43,7 +43,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.3.6';
+  const VERSION = '0.6.0';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -302,6 +302,7 @@
     save(PREF, prefs);
     scheduleScan();
     scheduleRender();
+    connectChanged();
   }
   function reminders() {
     const log = daily.day === today ? daily : {};
@@ -476,7 +477,7 @@
     scan();
     addEventListener('hashchange', scheduleScan);
     addEventListener('popstate', scheduleScan);
-    onRemoteChange(PREF, () => { prefs = readPrefs(); scheduleScan(); scheduleRender(); });
+    onRemoteChange(PREF, () => { prefs = readPrefs(); scheduleScan(); scheduleRender(); connectChanged(true); });
     onRemoteChange(ITEMS, () => useCatalog(load(ITEMS, {})));
     onRemoteChange(TODAY, () => { daily = load(TODAY, {}); scheduleRender(); });
     onRemoteChange(MUTED, () => { muted = load(MUTED, {}); scheduleRender(); });
@@ -485,6 +486,243 @@
       if (url !== location.href) { url = location.href; scheduleScan(); }
       if (today !== dayKey()) { today = dayKey(); scheduleRender(); }
     }, 3000);
+  }
+
+  // ---- TTT Connect: opt-in sync of the companion settings (local development builds only) ----
+  // Only a copy installed from the local update server offers it, and it sends nothing until the
+  // player reads the disclosure and chooses Sync preferences. That one request carries the Torn API
+  // key (PDA's injected key, or one typed into a masked field) to TTT Connect, which passes it to
+  // Account Manager to verify the player. The Hub never stores or logs the key; it is dropped as soon
+  // as the request is sent. Just the "hub" preference is synced. Other keys on the server are sent
+  // back unchanged, and TTT Connect's copy wins on linking and on a conflict. The device token lives
+  // only in this script's Tampermonkey storage (in memory on Torn PDA). It goes only to TTT Connect,
+  // in an Authorization header through GM_xmlhttpRequest, never to the page, localStorage or a URL.
+  const CONNECT_URL = 'http://127.0.0.1:3005';
+  const CONNECT_KEY = 'ttt.hub.connect.v1';
+  const connectAvailable = BASE_URL === 'http://127.0.0.1:8765' && typeof GM_xmlhttpRequest === 'function';
+  const connectPersists = hasGM && !IS_PDA;
+  const PULL_EVERY = 5 * 60 * 1000;
+  let connectMemory = null, connectBusy = false, connectMessage = '', pushTimer = 0, lastPull = 0;
+  const blankConnect = () => ({ optIn: false, token: '', playerId: 0, lastPlayer: 0, revision: 0, synced: '', server: {} });
+  let pendingLink = null; // { token, playerId } waiting for the player to confirm an account change (memory only)
+  const plainObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  function readConnect() {
+    const raw = connectPersists ? load(CONNECT_KEY, null) : connectMemory;
+    const c = { ...blankConnect(), ...(plainObject(raw) ? raw : {}) };
+    c.optIn = c.optIn === true;
+    if (typeof c.token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(c.token)) c.token = '';
+    if (!positive(c.playerId)) c.playerId = 0;
+    if (!positive(c.lastPlayer)) c.lastPlayer = 0;
+    if (!Number.isSafeInteger(c.revision) || c.revision < 0) c.revision = 0;
+    if (typeof c.synced !== 'string') c.synced = '';
+    if (!plainObject(c.server)) c.server = {};
+    return c;
+  }
+  function writeConnect(c) {
+    if (connectPersists) save(CONNECT_KEY, c);
+    else connectMemory = c;
+  }
+  const linked = () => connectAvailable && readConnect().optIn && Boolean(readConnect().token);
+  const validDoc = data => plainObject(data) && Number.isSafeInteger(data.revision) && data.revision >= 0 && plainObject(data.preferences);
+
+  function connectRequest(method, path, { body, token } = {}) {
+    return new Promise((resolve, reject) => {
+      const headers = { Accept: 'application/json' };
+      if (body !== undefined) headers['Content-Type'] = 'application/json';
+      if (token) headers.Authorization = 'Bearer ' + token;
+      GM_xmlhttpRequest({
+        method, url: CONNECT_URL + path, headers, timeout: 10000, anonymous: true, redirect: 'error',
+        data: body === undefined ? undefined : JSON.stringify(body),
+        onload: (response) => {
+          let data = null;
+          try { data = response.responseText ? JSON.parse(response.responseText) : null; } catch (_) { data = null; }
+          resolve({ status: response.status, data });
+        },
+        onerror: () => reject(new Error('TTT Connect is not reachable. Your settings stay on this device.')),
+        ontimeout: () => reject(new Error('TTT Connect timed out. Your settings stay on this device.')),
+      });
+    });
+  }
+
+  // TTT Connect's copy wins. Returns false when the server has no usable Hub settings yet.
+  function adoptServer(doc) {
+    const c = readConnect();
+    const hub = preferences(doc.preferences.hub);
+    c.revision = doc.revision;
+    c.server = doc.preferences;
+    if (hub) c.synced = JSON.stringify(hub);
+    writeConnect(c); // before saving PREF, so other tabs see it as already synced
+    if (hub && JSON.stringify(readPrefs()) !== c.synced) {
+      save(PREF, hub);
+      prefs = hub;
+      scheduleScan();
+    }
+    return Boolean(hub);
+  }
+
+  // Forget the session but remember which player this Hub last synced, to guard account changes.
+  const unlinkedState = c => ({ ...blankConnect(), lastPlayer: c.playerId || c.lastPlayer });
+  function lostLink() {
+    writeConnect(unlinkedState(readConnect()));
+    connectMessage = 'TTT Connect no longer accepts this device. Choose Sync preferences to link again.';
+  }
+
+  async function connectPull(depth = 0) {
+    const c = readConnect();
+    if (!c.optIn || !c.token) return;
+    lastPull = Date.now();
+    const response = await connectRequest('GET', '/v1/preferences', { token: c.token });
+    if (response.status === 401) { lostLink(); return; }
+    if (response.status !== 200 || !validDoc(response.data)) throw new Error(`TTT Connect sent an unexpected reply (HTTP ${response.status}).`);
+    if (!adoptServer(response.data) && depth < 2) await connectPush(depth + 1);
+  }
+
+  async function connectPush(depth = 0) {
+    const c = readConnect();
+    if (!c.optIn || !c.token) return;
+    const hub = readPrefs();
+    const body = { revision: c.revision, preferences: { ...c.server, hub } };
+    const response = await connectRequest('PUT', '/v1/preferences', { token: c.token, body });
+    if (response.status === 401) { lostLink(); return; }
+    if (response.status === 409) {
+      connectMessage = 'Changed on another device. Using the TTT Connect copy.';
+      if (depth < 2) await connectPull(depth + 1);
+      return;
+    }
+    if (response.status !== 200 || !validDoc(response.data)) throw new Error(`TTT Connect sent an unexpected reply (HTTP ${response.status}).`);
+    const next = readConnect();
+    next.revision = response.data.revision;
+    next.server = response.data.preferences;
+    next.synced = JSON.stringify(hub);
+    writeConnect(next);
+  }
+
+  async function connectRun(task) {
+    if (!connectAvailable || connectBusy) return;
+    connectBusy = true;
+    scheduleRender();
+    try {
+      await task();
+    } catch (error) {
+      connectMessage = error.message;
+    } finally {
+      connectBusy = false;
+      scheduleRender();
+    }
+  }
+
+  const TORN_KEY = /^[A-Za-z0-9]{16}$/;
+  // Only short error codes from TTT Connect are shown; nothing else from the reply reaches the page.
+  const safeCode = data => (typeof data?.error === 'string' && /^[a-z_]{1,48}$/.test(data.error) ? ` (${data.error})` : '');
+
+  async function finishLink(token, playerId) {
+    writeConnect({ ...blankConnect(), optIn: true, token, playerId, lastPlayer: playerId });
+    pendingLink = null;
+    connectMessage = '';
+    await connectPull(); // TTT Connect's copy wins on linking; an empty account gets this device's settings
+    if (!connectMessage) connectMessage = `Syncing with player ${playerId}.`;
+  }
+
+  // The one request that carries the API key. `apiKey` is a local value the caller has already cleared from the form.
+  async function connectSync(apiKey) {
+    if (!TORN_KEY.test(apiKey)) { connectMessage = 'A Torn API key is 16 letters and digits.'; return; }
+    let response;
+    try {
+      response = await connectRequest('POST', '/v1/sync', { body: { apiKey, device: 'Hub' } });
+    } finally {
+      apiKey = '';
+    }
+    const token = response.data?.token, playerId = response.data?.playerId;
+    if (response.status < 200 || response.status >= 300) throw new Error(`TTT Connect could not verify that key (HTTP ${response.status})${safeCode(response.data)}. Nothing was synced.`);
+    if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token) || !positive(playerId)) throw new Error('TTT Connect sent an unexpected reply. Nothing was synced.');
+    const last = readConnect().lastPlayer;
+    if (last && last !== playerId) {
+      pendingLink = { token, playerId }; // held in memory until the player confirms or cancels
+      connectMessage = '';
+      return;
+    }
+    await finishLink(token, playerId);
+  }
+
+  async function cancelLink() {
+    const pending = pendingLink;
+    pendingLink = null;
+    connectMessage = 'Account change cancelled. Nothing was synced.';
+    if (pending) try { await connectRequest('DELETE', '/v1/session', { token: pending.token }); } catch (_) { /* expires on its own */ }
+  }
+
+  async function connectUnlink(message) {
+    const c = readConnect();
+    writeConnect(unlinkedState(c));
+    connectMessage = message;
+    if (c.token) {
+      try { await connectRequest('DELETE', '/v1/session', { token: c.token }); }
+      catch (_) { connectMessage = message + ' TTT Connect was not reachable, so the session ends when it expires.'; }
+    }
+  }
+
+  // Local Hub settings changed. A hidden tab leaves changes made elsewhere to the tab you look at.
+  function connectChanged(fromElsewhere = false) {
+    if (!linked() || (fromElsewhere && document.hidden)) return;
+    if (JSON.stringify(readPrefs()) === readConnect().synced) return;
+    clearTimeout(pushTimer);
+    pushTimer = setTimeout(() => connectRun(connectPush), 1500);
+  }
+
+  function connectWake() {
+    if (!linked() || document.hidden) return;
+    if (JSON.stringify(readPrefs()) !== readConnect().synced) connectChanged();
+    else if (Date.now() - lastPull > 60000) connectRun(connectPull);
+  }
+
+  function connectStart() {
+    if (!connectAvailable) return;
+    onRemoteChange(CONNECT_KEY, scheduleRender);
+    document.addEventListener('visibilitychange', connectWake);
+    setInterval(() => { if (Date.now() - lastPull >= PULL_EVERY) connectWake(); }, 60000);
+    connectWake();
+  }
+
+  function connectControls() {
+    if (!connectAvailable) return [];
+    const c = readConnect();
+    const note = text => el('p', { class: 'small muted', text });
+    const nodes = [el('h3', { text: 'TTT Connect · local development' })];
+    if (pendingLink) {
+      nodes.push(el('p', { class: 'small', role: 'alert', text: `That key belongs to player ${pendingLink.playerId}, but this Hub last synced player ${c.lastPlayer}. ` +
+          `Switching replaces this device's Hub settings with player ${pendingLink.playerId}'s copy, or uploads them if that account has none.` }),
+        el('button', { class: 'act primary', type: 'button', text: `Switch to player ${pendingLink.playerId}`, disabled: connectBusy,
+          onclick: () => { const { token, playerId } = pendingLink; connectRun(() => finishLink(token, playerId)); } }),
+        el('button', { class: 'act', type: 'button', text: 'Cancel', disabled: connectBusy, onclick: () => connectRun(cancelLink) }));
+    } else if (!c.token) {
+      nodes.push(note('Sync your reminders, highlights and price targets with TTT Connect running on this computer.'),
+        el('p', { class: 'small', text: 'Choosing Sync preferences sends your Torn API key once, through TTT Connect on this computer, to Account Manager to verify your Torn account. ' +
+          'The key is never saved by the Hub or on the server, and nothing is sent until you choose it.' }));
+      const busy = connectBusy ? 'Verifying…' : 'Sync preferences';
+      if (pdaAccess) {
+        nodes.push(note('Uses the API key set in Torn PDA.'),
+          el('button', { class: 'act primary', type: 'button', text: busy, disabled: connectBusy, onclick: () => connectRun(() => connectSync(pdaKey)) }));
+      } else {
+        const key = el('input', { type: 'password', placeholder: 'Torn API key', 'aria-label': 'Torn API key', maxlength: 16, minlength: 16,
+          autocomplete: 'off', spellcheck: 'false', required: true });
+        nodes.push(el('form', { class: 'target', onsubmit: (event) => {
+          event.preventDefault();
+          const value = key.value.trim();
+          key.value = '';
+          connectRun(() => connectSync(value));
+        } }, key, el('button', { class: 'act primary', type: 'submit', text: busy, disabled: connectBusy })),
+        note('The key is used for this one check and then forgotten.'));
+      }
+    } else {
+      nodes.push(note(`Syncing with player ${c.playerId} · revision ${c.revision}. Prayer, shop and price-target settings sync.`),
+        el('button', { class: 'act', type: 'button', text: connectBusy ? 'Syncing…' : 'Sync now', disabled: connectBusy,
+          onclick: () => connectRun(() => (JSON.stringify(readPrefs()) !== readConnect().synced ? connectPush() : connectPull())) }),
+        el('button', { class: 'act', type: 'button', text: 'Stop syncing', disabled: connectBusy,
+          onclick: () => connectRun(() => connectUnlink('Sync stopped. Your settings stay on this device.')) }));
+      if (!connectPersists) nodes.push(note('On Torn PDA sync lasts until this tab reloads.'));
+    }
+    if (connectMessage) nodes.push(el('p', { class: 'small', role: 'status', text: connectMessage }));
+    return nodes;
   }
 
   function companionControls(check) {
@@ -733,7 +971,9 @@
   let root = null;
   let button = null;
   let panel = null;
-  let panelTab = null; // null when closed, else 'scripts' | 'notices' | 'settings'
+  let panelTab = null; // null when closed, else 'notices' | 'settings'
+  let freshNotices = new Set(); // unread when Notices was opened; still marked as new while it stays open
+  let scriptsOpen = false; // the collapsed TTT scripts section in Settings
   let pulse = false;
   let lastBadge = 0;
   let renderQueued = false;
@@ -841,6 +1081,14 @@
     .tag.beta { border-color: var(--beta-line); background: var(--beta-bg); color: var(--beta-text); font-weight: 750; }
     .notice { padding: 10px; border: 1px solid var(--line); border-left: 4px solid var(--info); border-radius: 10px; background: var(--surface); }
     .notice + .notice { margin-top: 6px; }
+    .notice .new { padding: 0 6px; border-radius: 999px; background: var(--accent); color: var(--on-accent); font-size: 10px; font-weight: 800; text-transform: uppercase; }
+    .section { margin-top: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+    .section > summary { display: flex; align-items: center; gap: 6px; padding: 9px 10px; cursor: pointer; font-weight: 700; list-style: none; }
+    .section > summary::-webkit-details-marker { display: none; }
+    .section > summary::before { content: '▸'; color: var(--muted); }
+    .section[open] > summary::before { content: '▾'; }
+    .section > summary .meta { flex: 1; font-weight: 400; }
+    .section-body { padding: 0 10px 10px; }
     .notice.warning { border-left-color: var(--warning); }
     .notice.critical { border-left-color: var(--critical); }
     .notice.read { opacity: .7; }
@@ -930,7 +1178,7 @@
     button.addEventListener('pointercancel', finish);
     button.addEventListener('click', (event) => {
       if (suppressClick) { suppressClick = false; event.preventDefault(); return; }
-      if (panelTab) closePanel(); else openPanel(unreadNotices().length ? 'notices' : 'scripts');
+      if (panelTab) closePanel(); else openPanel('notices');
     });
   }
 
@@ -979,6 +1227,7 @@
   }
 
   function openPanel(tab) {
+    if (tab === 'notices' && panelTab !== 'notices') freshNotices = new Set(unreadNotices().map((notice) => notice.id));
     panelTab = tab;
     render();
     panel.querySelector('[aria-selected="true"]')?.focus();
@@ -1000,9 +1249,14 @@
     host.style.display = hiddenHere ? 'none' : '';
     if (hiddenHere) return;
 
+    // Notices on screen count as read, so mark them before counting.
+    if (panelTab === 'notices') {
+      const seen = unreadNotices().map((notice) => notice.id);
+      for (const id of seen) freshNotices.add(id);
+      markRead(seen);
+    }
     const unread = unreadNotices();
-    const scriptBadges = [...scripts.values()].reduce((sum, script) => sum + script.badge, 0);
-    const total = unread.length + scriptBadges + reminders().length;
+    const total = unread.length + scriptBadgeTotal() + reminders().length;
     hub.dataset.theme = settings.theme;
     button.querySelector('.count')?.remove();
     if (total) {
@@ -1023,7 +1277,6 @@
     const spot = placeButton();
     panel.hidden = !panelTab;
     if (panelTab) {
-      if (panelTab === 'notices') markRead(unread.map((notice) => notice.id));
       panel.replaceChildren(renderBrand(), renderTabs(), el('div', { class: 'body' }, ...renderBody()));
       placePanel(spot);
     }
@@ -1041,20 +1294,23 @@
     return el('div', { class: 'brand' }, lockup('TTT Hub'), el('span', { class: 'tagline', text: 'That Torn Tool' }));
   }
 
+  const scriptBadgeTotal = () => [...scripts.values()].reduce((sum, script) => sum + script.badge, 0);
+  const shortCount = (n) => (n > 99 ? '99+' : String(n));
+
+  // Notices counts unread notices and open reminders; Settings counts badges from connected scripts.
   function renderTabs() {
-    const unread = unreadNotices().length;
-    const tab = (id, label, count) => el('button', {
+    const tab = (id, label, count, what) => el('button', {
       class: 'tab', type: 'button', role: 'tab', 'aria-selected': String(panelTab === id),
+      'aria-label': count ? `${label}, ${count} ${what}` : null,
       onclick: () => openPanel(id),
-    }, label, count ? el('span', { class: 'n', text: String(count) }) : null);
+    }, label, count ? el('span', { class: 'n', 'aria-hidden': 'true', text: shortCount(count) }) : null);
     return el('div', { class: 'tabs', role: 'tablist' },
-      tab('scripts', 'Scripts', reminders().length), tab('notices', 'Notices', unread), tab('settings', 'Settings'));
+      tab('notices', 'Notices', unreadNotices().length + reminders().length, 'new'),
+      tab('settings', 'Settings', scriptBadgeTotal(), 'from scripts'));
   }
 
   function renderBody() {
-    if (panelTab === 'notices') return renderNotices();
-    if (panelTab === 'settings') return renderSettings();
-    return renderScripts();
+    return panelTab === 'settings' ? renderSettings() : renderNotices();
   }
 
   function tagNodes(tags) {
@@ -1062,23 +1318,30 @@
     return tags.filter((tag) => labels[tag]).map((tag) => el('span', { class: `tag ${tag}`, text: labels[tag] }));
   }
 
-  function renderScripts() {
-    const byId = new Map(catalogue.scripts.map((item) => [item.id, item]));
-    const installed = [...scripts.values()].sort((a, b) => a.name.localeCompare(b.name));
-    const more = catalogue.scripts.filter((item) => item.id !== SELF_ID && !scripts.has(item.id));
-    const hubRelease = byId.get(SELF_ID);
+  // Top of Notices: reminders, the dashboard shortcut and a Hub update, above the notices themselves.
+  function noticeHeader() {
     const nodes = reminderRows();
-
     nodes.push(el('div', { class: 'row' },
       (() => { const icon = el('div', { class: 'icon brand-tile' }); icon.innerHTML = TTT_MARK; return icon; })(),
       el('div', { class: 'info' }, el('div', { class: 'name', text: 'That Torn Tool' }), el('div', { class: 'desc', text: 'The TTT web dashboard' })),
       el('div', { class: 'actions' }, el('a', { class: 'act', href: DASHBOARD_URL, target: '_blank', rel: 'noopener', text: 'Open' }))));
-
+    const hubRelease = catalogue.scripts.find((item) => item.id === SELF_ID);
     if (hubRelease && newerVersion(hubRelease.version, VERSION)) {
       nodes.push(el('div', { class: 'row' },
         el('div', { class: 'info' }, el('div', { class: 'name', text: `TTT Hub ${hubRelease.version} is out` }), el('div', { class: 'meta', text: `You have ${VERSION}` })),
         el('div', { class: 'actions' }, el('a', { class: 'act primary', href: hubRelease.install, target: '_blank', rel: 'noopener', text: 'Update' }))));
     }
+    return nodes;
+  }
+
+  // Script management and the catalogue, inside a section of Settings that starts collapsed.
+  function scriptsSection(check) {
+    const byId = new Map(catalogue.scripts.map((item) => [item.id, item]));
+    const installed = [...scripts.values()].sort((a, b) => a.name.localeCompare(b.name));
+    const more = catalogue.scripts.filter((item) => item.id !== SELF_ID && !scripts.has(item.id));
+    const updates = installed.filter((script) => byId.get(script.id) && script.version && newerVersion(byId.get(script.id).version, script.version)).length;
+    const badges = scriptBadgeTotal();
+    const nodes = [];
 
     nodes.push(el('h3', { text: 'Your TTT scripts' }));
     if (!installed.length) {
@@ -1120,19 +1383,37 @@
     if (catalogue.state === 'ready') {
       nodes.push(el('p', { class: 'muted small' }, 'Install opens your script manager to confirm. Scripts installed before they supported the hub show under More until they update.'));
     }
-    nodes.push(footer());
-    return nodes;
+    if (installed.length) {
+      nodes.push(el('h3', { text: 'Script buttons' }),
+        el('p', { class: 'muted small', text: 'Connected scripts move their buttons into the hub. Tick one to keep its own button too.' }));
+      for (const script of installed) {
+        nodes.push(check(ownButton(script.id), script.name, (value) => {
+          if (value) settings.ownButtons[script.id] = true; else delete settings.ownButtons[script.id];
+          saveSettings();
+          send('ttt-hub:registered', { id: script.id, ownButton: value });
+        }));
+      }
+    }
+    const extra = [badges ? `${shortCount(badges)} new` : '', updates ? `${updates} update${updates > 1 ? 's' : ''}` : ''].filter(Boolean).join(' · ');
+    const section = el('details', { class: 'section', open: scriptsOpen, ontoggle: () => { scriptsOpen = section.open; } },
+      el('summary', {}, 'TTT scripts', el('span', { class: 'meta', text: ` ${installed.length} connected` }),
+        extra ? el('span', { class: 'badge', text: extra }) : null),
+      el('div', { class: 'section-body' }, ...nodes));
+    return [section];
   }
 
   function renderNotices() {
     const list = visibleNotices();
-    const nodes = [];
+    const nodes = noticeHeader();
+    nodes.push(el('h3', { text: 'Notices' }));
     if (!list.length) nodes.push(el('p', { class: 'muted', text: 'No notices from TTT right now.' }));
     for (const notice of list) {
       const date = notice.posted ? new Date(notice.posted).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) : '';
-      nodes.push(el('div', { class: `notice ${notice.level}${noticeState.read[notice.id] ? ' read' : ''}` },
+      const fresh = freshNotices.has(notice.id) || !noticeState.read[notice.id];
+      nodes.push(el('div', { class: `notice ${notice.level}${fresh ? '' : ' read'}` },
         el('div', { class: 'head' },
           el('span', { class: 'title', text: notice.title }),
+          fresh ? el('span', { class: 'new', text: 'New' }) : null,
           notice.level !== 'info' ? el('span', { class: 'level', text: notice.level === 'critical' ? 'Urgent' : 'Warning' }) : null,
           el('span', { class: 'meta', text: date }),
           el('button', {
@@ -1174,6 +1455,7 @@
 
     const nodes = [
       ...companionControls(check),
+      ...connectControls(),
       el('h3', { text: 'Theme' }),
       ...Object.keys(THEMES).map(themeChoice),
       el('h3', { text: 'Button position' }),
@@ -1189,18 +1471,7 @@
     if (typeof GM_notification === 'function') {
       nodes.push(el('h3', { text: 'Notices' }), check(settings.desktopAlerts, 'Desktop alert for new TTT notices', (value) => { settings.desktopAlerts = value; saveSettings(); }));
     }
-    const installed = [...scripts.values()];
-    if (installed.length) {
-      nodes.push(el('h3', { text: 'Script buttons' }),
-        el('p', { class: 'muted small', text: 'Connected scripts move their buttons into the hub. Tick one to keep its own button too.' }));
-      for (const script of installed) {
-        nodes.push(check(ownButton(script.id), script.name, (value) => {
-          if (value) settings.ownButtons[script.id] = true; else delete settings.ownButtons[script.id];
-          saveSettings();
-          send('ttt-hub:registered', { id: script.id, ownButton: value });
-        }));
-      }
-    }
+    nodes.push(...scriptsSection(check));
     nodes.push(el('p', { class: 'meta', text: `TTT Hub v${VERSION}` }), footer());
     return nodes;
   }
@@ -1227,6 +1498,7 @@
     onRemoteChange(NOTICE_CACHE_KEY, () => refreshNotices());
     refreshCatalogue();
     refreshNotices();
+    connectStart();
     setInterval(() => refreshNotices(), NOTICE_REFRESH);
     document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshNotices(); });
   }
