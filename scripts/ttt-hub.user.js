@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.8.1
+// @version      0.8.2
 // @description  TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -45,7 +45,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.8.1';
+  const VERSION = '0.8.2';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -925,6 +925,25 @@
     else connectMemory = c;
   }
   const linked = () => connectAvailable && readConnect().optIn && Boolean(readConnect().token);
+  // A saved device token alone doesn't tell us whether this tab can still sync.
+  let confirmedToken = '', confirmedAt = 0, syncFailed = false;
+  function syncStatus(now = Date.now()) {
+    if (!connectAvailable) return 'Sync unavailable';
+    if (connectBusy) return 'Syncing…';
+    const c = readConnect();
+    if (pendingLink) return 'Confirm account';
+    if (!c.optIn || !c.token) return 'Sync off';
+    if (navigator.onLine === false) return 'Sync offline';
+    if (syncFailed) return 'Sync failed';
+    if (JSON.stringify(readPrefs()) !== c.synced) return 'Sync pending';
+    if (confirmedToken !== c.token || !confirmedAt || now - confirmedAt > PULL_EVERY + 60000) return 'Sync unverified';
+    return 'Sync connection active';
+  }
+  function confirmSync(token) {
+    confirmedToken = token;
+    confirmedAt = Date.now();
+    syncFailed = false;
+  }
   const validDoc = data => plainObject(data) && Number.isSafeInteger(data.revision) && data.revision >= 0 && plainObject(data.preferences);
 
   function connectRequest(method, path, { body, token } = {}) {
@@ -975,9 +994,12 @@
     if (!c.optIn || !c.token) return;
     lastPull = Date.now();
     const response = await connectRequest('GET', '/v1/preferences', { token: c.token });
+    if (readConnect().token !== c.token) return;
     if (response.status === 401) { lostLink(); return; }
     if (response.status !== 200 || !validDoc(response.data)) throw new Error(`TTT Connect sent an unexpected reply (HTTP ${response.status}).`);
-    if (!adoptServer(response.data) && depth < 2) await connectPush(depth + 1);
+    if (adoptServer(response.data)) confirmSync(c.token);
+    else if (depth < 2) await connectPush(depth + 1);
+    else throw new Error('Could not confirm settings. Try Sync now.');
   }
 
   async function connectPush(depth = 0) {
@@ -986,10 +1008,12 @@
     const hub = readPrefs();
     const body = { revision: c.revision, preferences: { ...c.server, hub } };
     const response = await connectRequest('PUT', '/v1/preferences', { token: c.token, body });
+    if (readConnect().token !== c.token) return;
     if (response.status === 401) { lostLink(); return; }
     if (response.status === 409) {
       connectMessage = 'Changed on another device. Using the TTT Connect copy.';
       if (depth < 2) await connectPull(depth + 1);
+      else throw new Error('Settings changed again. Try Sync now.');
       return;
     }
     if (response.status !== 200 || !validDoc(response.data)) throw new Error(`TTT Connect sent an unexpected reply (HTTP ${response.status}).`);
@@ -998,15 +1022,18 @@
     next.server = response.data.preferences;
     next.synced = JSON.stringify(hub);
     writeConnect(next);
+    confirmSync(c.token);
   }
 
   async function connectRun(task) {
     if (!connectAvailable || connectBusy) return;
     connectBusy = true;
+    connectMessage = '';
     scheduleRender();
     try {
       await task();
     } catch (error) {
+      syncFailed = true;
       connectMessage = error.message;
     } finally {
       connectBusy = false;
@@ -1023,7 +1050,6 @@
     pendingLink = null;
     connectMessage = '';
     await connectPull(); // TTT Connect's copy wins on linking; an empty account gets this device's settings
-    if (!connectMessage) connectMessage = `Syncing with player ${playerId}.`;
   }
 
   // The one request that carries the API key. `apiKey` is a local value the caller has already cleared from the form.
@@ -1057,6 +1083,8 @@
 
   async function connectUnlink(message) {
     const c = readConnect();
+    confirmedToken = '';
+    confirmedAt = 0;
     writeConnect(unlinkedState(c));
     connectMessage = message;
     if (c.token) {
@@ -1081,7 +1109,20 @@
 
   function connectStart() {
     if (!connectAvailable) return;
-    onRemoteChange(CONNECT_KEY, scheduleRender);
+    onRemoteChange(CONNECT_KEY, () => {
+      if (readConnect().token !== confirmedToken) {
+        confirmedToken = '';
+        confirmedAt = lastPull = 0;
+        syncFailed = false;
+        connectMessage = '';
+        connectWake();
+      }
+      scheduleRender();
+    });
+    window.addEventListener('offline', () => {
+      if (linked()) { lastPull = 0; scheduleRender(); }
+    });
+    window.addEventListener('online', () => { if (linked()) { connectWake(); scheduleRender(); } });
     document.addEventListener('visibilitychange', connectWake);
     setInterval(() => { if (Date.now() - lastPull >= PULL_EVERY) connectWake(); }, 60000);
     connectWake();
@@ -1118,7 +1159,9 @@
         note('The key is used for this one check and then forgotten.'));
       }
     } else {
-      nodes.push(note(`Syncing with player ${c.playerId} · revision ${c.revision}. Prayer, shop and price-target settings sync.`),
+      const last = confirmedToken === c.token && confirmedAt ? new Date(confirmedAt).toLocaleString() : '';
+      nodes.push(note(`${syncStatus()} · Player ${c.playerId} · Revision ${c.revision}`),
+        note(last ? 'Last successful sync on this tab: ' + last : 'No confirmed sync on this tab yet.'),
         el('button', { class: 'act', type: 'button', text: connectBusy ? 'Syncing…' : 'Sync now', disabled: connectBusy,
           onclick: () => connectRun(() => (JSON.stringify(readPrefs()) !== readConnect().synced ? connectPush() : connectPull())) }),
         el('button', { class: 'act', type: 'button', text: 'Stop syncing', disabled: connectBusy,
@@ -1642,6 +1685,10 @@
     .lockup .ttt-mark { width: 58px; height: auto; }
     .lockup .word { font: 800 9px/1 Inter, system-ui, sans-serif; letter-spacing: .24em; margin-right: -.24em; white-space: nowrap; }
     .brand .tagline { flex: 1; min-width: 0; color: #bdb1d1; font-size: 11px; text-align: right; }
+    .brand .sync-state { display: block; margin-top: 3px; font-weight: 700; color: #bcc3d1; }
+    .brand .sync-state::before { content: ''; display: inline-block; width: 7px; height: 7px; background: currentColor; border-radius: 50%; margin-right: 5px; }
+    .brand .sync-state.active { color: #55dfa7; }
+    .brand .sync-state.waiting { color: #ffd487; }
     .tabs { display: flex; gap: 2px; padding: 6px; border-bottom: 1px solid var(--line); background: var(--surface); }
     .tab {
       flex: 1; min-height: 34px; border: 0; border-radius: 8px; background: none; color: var(--muted);
@@ -1902,7 +1949,11 @@
   }
 
   function renderBrand() {
-    return el('div', { class: 'brand' }, lockup('TTT Hub'), el('span', { class: 'tagline', text: 'That Torn Tool' }));
+    const status = syncStatus();
+    const tone = status === 'Sync connection active' ? 'active' : linked() ? 'waiting' : '';
+    return el('div', { class: 'brand' }, lockup('TTT Hub'),
+      el('span', { class: 'tagline', text: 'That Torn Tool' },
+        el('span', { class: 'sync-state ' + tone, role: 'status', text: status })));
   }
 
   const scriptBadgeTotal = () => [...scripts.values()].reduce((sum, script) => sum + script.badge, 0);
