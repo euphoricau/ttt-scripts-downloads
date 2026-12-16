@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.6.0
-// @description  View TTT notices, daily reminders and price highlights. Torn PDA uses its configured key for public NPC and Export prices from Torn.
+// @version      0.8.1
+// @description  TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
 // @match        https://torn.com/*
@@ -18,5 +18,7 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM_notification
 // @connect      euphoricau.github.io
+// @connect      ttt-connect-production.up.railway.app
 // @connect      127.0.0.1
+// @connect      api.torn.com
 // ==/UserScript==

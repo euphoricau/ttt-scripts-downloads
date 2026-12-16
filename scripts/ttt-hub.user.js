@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.6.0
-// @description  View TTT notices, daily reminders and price highlights. Torn PDA uses its configured key for public NPC and Export prices from Torn.
+// @version      0.8.1
+// @description  TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
 // @match        https://torn.com/*
@@ -18,7 +18,9 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM_notification
 // @connect      euphoricau.github.io
+// @connect      ttt-connect-production.up.railway.app
 // @connect      127.0.0.1
+// @connect      api.torn.com
 // ==/UserScript==
 
 /*
@@ -43,7 +45,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.6.0';
+  const VERSION = '0.8.1';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -157,14 +159,51 @@
   const positive = n => Number.isSafeInteger(n) && n > 0;
   const itemId = id => /^[1-9]\d{0,15}$/.test(String(id)) && positive(Number(id));
   const timestamp = n => Number.isSafeInteger(n) && n >= 0 && n <= Date.now() + 60000;
+  // Listing price rules (optional hub.pricing): item ID -> { market?, bazaar? }, each venue exactly
+  // { flat: dollars } or { mv: basis points of market value, 1..1000000 (105% = 10500) }. At most 200 items.
+  const isPlain = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  function pricingVenue(venue) {
+    if (!isPlain(venue)) return null;
+    const keys = Object.keys(venue);
+    if (keys.length !== 1) return null;
+    if (keys[0] === 'flat' && positive(venue.flat)) return { flat: venue.flat };
+    if (keys[0] === 'mv' && Number.isInteger(venue.mv) && venue.mv >= 1 && venue.mv <= 1000000) return { mv: venue.mv };
+    return null;
+  }
+  function pricingRules(data) {
+    if (!isPlain(data)) return null;
+    const entries = Object.entries(data);
+    if (entries.length > 200) return null;
+    const rules = {};
+    for (const [id, rule] of entries) {
+      if (!/^[1-9]\d{0,9}$/.test(id) || !isPlain(rule)) return null;
+      const venues = Object.keys(rule);
+      if (!venues.length || venues.some(v => v !== 'market' && v !== 'bazaar')) return null;
+      rules[id] = {};
+      for (const v of venues) {
+        const clean = pricingVenue(rule[v]);
+        if (!clean) return null;
+        rules[id][v] = clean;
+      }
+    }
+    return rules;
+  }
   function preferences(data) {
     if (!timestamp(data?.updatedAt) || !['prayer', 'shops', 'npc'].every(k => typeof data[k] === 'boolean')
       || !data.targets || typeof data.targets !== 'object' || Array.isArray(data.targets)) return null;
     const entries = Object.entries(data.targets);
     if (entries.length > 200 || entries.some(([id, price]) => !itemId(id) || !positive(price))) return null;
     const { updatedAt, prayer, shops, npc } = data;
-    return { updatedAt, prayer, shops, npc, targets: Object.fromEntries(entries) };
+    const result = { updatedAt, prayer, shops, npc, targets: Object.fromEntries(entries) };
+    if (Object.hasOwn(data, 'pricing')) {
+      const pricing = pricingRules(data.pricing);
+      if (!pricing) return null;
+      result.pricing = pricing;
+    }
+    return result;
   }
+  // A copy without pricing (an older Dashboard or server) keeps the rules already here. An empty object clears them.
+  const keepPricing = (next, current) => (next && !Object.hasOwn(next, 'pricing') && current?.pricing ? { ...next, pricing: current.pricing } : next);
   const readPrefs = () => preferences(load(PREF, null)) ||
     { updatedAt: 0, prayer: false, shops: false, npc: true, targets: {} };
 
@@ -178,7 +217,7 @@
     document.addEventListener('ttt-hub:pull', reply);
     onRemoteChange(PREF, reply);
     receive('save', data => {
-      const next = preferences(data);
+      const next = keepPricing(preferences(data), readPrefs());
       if (next && next.updatedAt >= readPrefs().updatedAt) {
         save(PREF, next);
         if (readPrefs().updatedAt === next.updatedAt) reply();
@@ -190,7 +229,8 @@
       const items = data.items.filter(i => itemId(i?.id) && typeof i.name === 'string')
         .map(i => ({
           id: Number(i.id), name: cleanText(i.name, 100), sell: positive(i.sell) ? i.sell : 0,
-          exportSell: validExport(i) ? i.exportSell : 0, exportCountry: validExport(i) ? i.exportCountry : ''
+          exportSell: validExport(i) ? i.exportSell : 0, exportCountry: validExport(i) ? i.exportCountry : '',
+          ...(positive(i.marketValue) ? { marketValue: i.marketValue } : {})
         }));
       if (items.length) save(ITEMS, { updatedAt: data.updatedAt, items });
     });
@@ -228,7 +268,7 @@
   let today = dayKey();
   const companionUrl = (BASE_URL.startsWith('http://127.0.0.1:8765') ? 'http://127.0.0.1:3003/' : DASHBOARD_URL) + '#hub';
   // Torn PDA injects this placeholder at runtime. Keep it out of storage,
-  // URLs, DOM events and the Dashboard. Only request Torn's public item list.
+  // URLs, DOM events and the Dashboard. Tracking requires separate opt-in.
   const pdaKey = '###PDA-APIKEY###';
   const pdaAccess = /^[a-zA-Z0-9]{16}$/.test(pdaKey);
   const hasPayouts = () => catalogueData.items?.some(hasQuotes);
@@ -252,13 +292,15 @@
           }
         }
       } else if (positive(value.sell_price)) sell = value.sell_price;
-      result.push({ id: Number(item.id), name: cleanText(item.name, 100), sell, exportSell, exportCountry });
+      result.push({ id: Number(item.id), name: cleanText(item.name, 100), sell, exportSell, exportCountry,
+        ...(positive(value.market_price) ? {marketValue:value.market_price} : {}) });
     }
     return result;
   }
   function useCatalog(data) {
     catalogueData = data;
     prices = new Map(data.items?.map(i => [i.id, i]));
+    if (listingVenue()) schedulePriceFill();
     names = nameIndex();
     priceMessage = '';
     scheduleScan();
@@ -266,7 +308,8 @@
   }
   async function refreshPrices(force = false) {
     if (!pdaAccess || loadingPrices || Date.now() < retryAt) return;
-    if (!force && catalogueData.items?.[0]?.exportSell !== undefined && hasPayouts() && Date.now() - catalogueData.updatedAt < 86400000) return;
+    if (!force && catalogueData.items?.[0]?.exportSell !== undefined && hasPayouts() &&
+        (!prefs.pricing || catalogueData.items.some(i=>i.marketValue)) && Date.now() - catalogueData.updatedAt < 86400000) return;
     loadingPrices = true;
     retryAt = Date.now() + 60000;
     try {
@@ -304,8 +347,348 @@
     scheduleRender();
     connectChanged();
   }
+  // ---- Progress tracking with the player's own Torn key (independent of the Dashboard) ----
+  // The key lives in memory by default (PDA's injected key is used as is). Only with an explicit tick is it
+  // remembered, and then only in this script's isolated Tampermonkey storage. It is sent to api.torn.com
+  // only, in the Authorization header, with redirects refused. It never goes into a URL, log, the page,
+  // the Dashboard bridge or TTT Connect. Only the counts below are cached, never the key or raw logs.
+  const TRACK_KEY = 'ttt.hub.tracking.v1'; // counts, access and log-type ids (no key)
+  const TRACK_SECRET = 'ttt.hub.trackingKey.v1'; // the remembered key, isolated GM storage only
+  const TRACK_API = 'https://api.torn.com/v2';
+  const TRACK_STALE = 10 * 60 * 1000; // opening Notices refreshes data older than this
+  const TRACK_GAP = 60 * 1000; // at most one refresh a minute, manual or not
+  const TRACK_LOG_PAGES = 3; // per log filter, per refresh
+  const canRemember = hasGM && !IS_PDA;
+  const tornKey = (value) => typeof value === 'string' && /^[A-Za-z0-9]{16}$/.test(value);
+  let trackMemoryKey = canRemember && tornKey(load(TRACK_SECRET, '')) ? load(TRACK_SECRET, '') : '';
+  let trackRemembered = Boolean(trackMemoryKey); // this tab's key is the remembered one
+  let trackBusy = false, trackMessage = '', trackLastRun = 0;
+
+  function blankTracking() {
+    return { player: 0, access: '', fetchedAt: 0, day: '', merits: null, honors: null, medals: null,
+      prayed: null, buys: null, buysAtLeast: false, reasons: {}, usePda: false, cap: 100, types: null };
+  }
+  function loadTracking() {
+    const raw = load(TRACK_KEY, null);
+    const t = { ...blankTracking(), ...(raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}) };
+    const pair = (v, a, b) => (v && Number.isSafeInteger(v[a]) && v[a] >= 0 && (v[b] === null || (Number.isSafeInteger(v[b]) && v[b] >= 0)) ? { [a]: v[a], [b]: v[b] } : null);
+    t.player = positive(t.player) ? t.player : 0;
+    t.access = typeof t.access === 'string' ? t.access.slice(0, 40) : '';
+    t.fetchedAt = timestamp(t.fetchedAt) ? t.fetchedAt : 0;
+    t.day = /^\d{4}-\d{2}-\d{2}$/.test(t.day) ? t.day : '';
+    t.merits = pair(t.merits, 'available', 'used');
+    t.honors = pair(t.honors, 'owned', 'total');
+    t.medals = pair(t.medals, 'owned', 'total');
+    t.prayed = typeof t.prayed === 'boolean' ? t.prayed : null;
+    t.buys = Number.isSafeInteger(t.buys) && t.buys >= 0 ? t.buys : null;
+    t.buysAtLeast = t.buysAtLeast === true;
+    t.reasons = t.reasons && typeof t.reasons === 'object' && !Array.isArray(t.reasons) ? t.reasons : {};
+    t.usePda = t.usePda === true;
+    t.cap = positive(t.cap) && t.cap <= 10000 ? t.cap : 100;
+    if (!t.types || typeof t.types !== 'object' || !timestamp(t.types.at)) t.types = null;
+    return t;
+  }
+  let tracking = loadTracking();
+  function saveTracking(next) {
+    tracking = next;
+    // Tab-only keys and injected PDA keys must not leave player data for another account.
+    save(TRACK_KEY, trackRemembered ? next : {
+      ...blankTracking(), cap:next.cap, types:next.types, usePda:next.usePda
+    });
+  }
+
+  // The key used for tracking: PDA's injected key when the player chose it, else the typed or remembered one.
+  const trackingKey = () => (pdaAccess && tracking.usePda ? pdaKey : trackMemoryKey);
+  const trackingOn = () => tornKey(trackingKey());
+
+  // Forget the key everywhere and drop data that belonged to it. Log-type ids and the cap are public, so they stay.
+  function forgetTrackingKey(message = 'Key forgotten. Tracking stopped.') {
+    trackMemoryKey = '';
+    trackRemembered = false;
+    if (canRemember) save(TRACK_SECRET, '');
+    saveTracking({ ...blankTracking(), cap: tracking.cap, types: tracking.types });
+    trackMessage = message;
+    scheduleRender();
+  }
+  // A new key: clear the old player's figures straight away, so nothing stale shows under the new key.
+  function useTrackingKey(key, remember) {
+    if (!tornKey(key)) { trackMessage = 'A Torn API key is 16 letters and digits.'; scheduleRender(); return; }
+    trackMemoryKey = key;
+    trackRemembered = canRemember && remember;
+    if (canRemember) save(TRACK_SECRET, trackRemembered ? key : '');
+    saveTracking({ ...blankTracking(), cap: tracking.cap, types: tracking.types });
+    trackMessage = '';
+    trackLastRun = 0;
+    return refreshTracking(true);
+  }
+
+  // One GET to api.torn.com. The key goes only in the Authorization header; query values come from this code.
+  function tornTrack(path, params = {}) {
+    const key = trackingKey();
+    if (!tornKey(key) || key !== activeTrackKey) return Promise.reject(new Error('Tracking stopped'));
+    const query = new URLSearchParams({ ...params, comment: 'TTTHub' });
+    const url = `${TRACK_API}/${path}?${query}`;
+    const fail = (code) => { const error = new Error('Torn API'); error.code = code; return error; };
+    const parse = (status, text, finalUrl) => {
+      if (finalUrl && !String(finalUrl).startsWith(TRACK_API + '/')) throw fail('redirect');
+      let body;
+      try { body = JSON.parse(text); } catch (_) { throw fail('unreadable'); }
+      if (body?.error) throw fail(Number(body.error.code) || 'torn');
+      if (status < 200 || status >= 300) throw fail('http');
+      return body;
+    };
+    if (typeof GM_xmlhttpRequest === 'function') {
+      return new Promise((resolve, reject) => GM_xmlhttpRequest({
+        method: 'GET', url, timeout: 15000, anonymous: true, redirect: 'error',
+        headers: { Authorization: 'ApiKey ' + key, Accept: 'application/json' },
+        onload: (r) => { try { resolve(parse(r.status, r.responseText, r.finalUrl)); } catch (error) { reject(error); } },
+        onerror: () => reject(fail('network')), ontimeout: () => reject(fail('network')),
+      }));
+    }
+    return fetch(url, { headers: { Authorization: 'ApiKey ' + key }, credentials: 'omit', redirect: 'error', cache: 'no-store' })
+      .catch(() => { throw fail('network'); })
+      .then(async (r) => parse(r.status, await r.text(), r.url));
+  }
+  function trackReason(error) {
+    const code = error?.code;
+    if (code === 2) return 'Torn says this key is incorrect.';
+    if (code === 16) return 'Needs a higher access level.';
+    if (code === 5) return 'Too many requests. Try again in a minute.';
+    if (code === 13 || code === 18) return 'Torn has paused this key.';
+    if (code === 'network') return 'Torn could not be reached.';
+    if (code === 'redirect') return 'Torn sent a redirect, so it was refused.';
+    return 'Torn sent an unexpected reply.';
+  }
+
+  // Log filters, as the Dashboard finds them: log types titled "pray" (else the church category, checked by
+  // title), and city shop purchases (a shop buy that is not abroad, bazaar, market, auction, points, faction,
+  // company or travel). Log-type ids are public and cached for a week.
+  const CITY_SHOP = (title) => /shop/i.test(title) && /buy|bought|purchase/i.test(title) && !/abroad|bazaar|market|auction|point|faction|company|travel/i.test(title);
+  async function logFilters() {
+    if (tracking.types && Date.now() - tracking.types.at < 7 * 86400000) return tracking.types;
+    const titled = (list) => (Array.isArray(list) ? list : []).map((t) => ({ id: Number(t?.id), title: String(t?.title || '') })).filter((t) => positive(t.id));
+    const types = titled((await tornTrack('torn/logtypes')).logtypes);
+    let prayer = types.filter((t) => /pray/i.test(t.title)).map((t) => t.id);
+    let prayerCat = 0;
+    if (!prayer.length) {
+      const cat = titled((await tornTrack('torn/logcategories')).logcategories).find((c) => /church|pray/i.test(c.title));
+      prayerCat = cat ? cat.id : 0;
+    }
+    const shop = types.filter((t) => CITY_SHOP(t.title)).map((t) => t.id);
+    const next = { at: Date.now(), prayer: prayer.slice(0, 50), prayerCat, shop: shop.slice(0, 50) };
+    tracking = { ...tracking, types: next };
+    return next;
+  }
+  // Older page of a log read: only the nanostamp or `to` cursor is taken from Torn's link, never the link itself.
+  function olderPage(response) {
+    try {
+      const params = new URL(response?._metadata?.links?.prev || '', TRACK_API).searchParams;
+      const stamp = params.get('nanostamp'), to = params.get('to');
+      if (stamp && /^\d+$/.test(stamp)) return { nanostamp: stamp };
+      if (to && /^\d+$/.test(to)) return { to };
+    } catch (_) { /* no older page */ }
+    return null;
+  }
+  // Items in one city shop purchase entry, without assuming one exact shape (as the Dashboard does).
+  function shopQuantity(entry) {
+    const data = entry?.data || {};
+    for (const k of ['quantity', 'qty', 'items_bought', 'count']) { const n = Number(data[k]); if (Number.isSafeInteger(n) && n > 0) return n; }
+    const list = Array.isArray(data.items) ? data.items : [];
+    const sum = list.reduce((total, item) => total + (Number(item?.qty ?? item?.quantity ?? item?.amount) || 1), 0);
+    return sum > 0 ? sum : 1;
+  }
+  // Read today's (TCT) entries for one filter, at most TRACK_LOG_PAGES pages. complete=false when cut short.
+  async function readToday(filter, from) {
+    const entries = [];
+    const seen = new Set();
+    let cursor = null;
+    for (let page = 0; page < TRACK_LOG_PAGES; page++) {
+      const response = await tornTrack('user/log', { ...filter, from, limit: 100, ...cursor });
+      if (!Array.isArray(response?.log)) throw new Error('Missing log');
+      for (const e of response.log) {
+        if (!e?.id || !Number.isSafeInteger(e.timestamp)) throw new Error('Incomplete log');
+        if (e.timestamp < from || seen.has(e.id)) continue;
+        seen.add(e.id);
+        entries.push(e);
+      }
+      cursor = olderPage(response);
+      if (!cursor) return { entries, complete: !response._metadata?.links?.prev };
+    }
+    return { entries, complete: false };
+  }
+  const prayerToday = (entries, filter) => entries.some((e) => (filter.log ? true : /pray/i.test(String(e?.details?.title || ''))));
+
+  // Refresh everything once. Each part fails on its own, so a lower-access key still fills what it can.
+  let activeTrackKey = '';
+  async function refreshTracking(force = false) {
+    if (!trackingOn() || trackBusy) return;
+    if (!force && tracking.fetchedAt && Date.now() - tracking.fetchedAt < TRACK_STALE && tracking.day === dayKey()) return;
+    if (Date.now() - trackLastRun < TRACK_GAP) { if (force) { trackMessage = 'Please wait a minute between refreshes.'; scheduleRender(); } return; }
+    trackBusy = true;
+    trackLastRun = Date.now();
+    const usedKey = trackingKey();
+    activeTrackKey = usedKey;
+    trackMessage = '';
+    scheduleRender();
+    const day = dayKey(), from = Math.floor(Date.parse(`${day}T00:00:00Z`) / 1000);
+    const next = { ...blankTracking(), usePda: tracking.usePda, cap: tracking.cap, types: tracking.types, day };
+    const reasons = {};
+    const attempt = async (name, task) => {
+      if (usedKey !== trackingKey()) throw new Error('Key changed');
+      try { await task(); } catch (error) {
+        reasons[name] = trackReason(error);
+        if ([2,5,13,18,'network','redirect'].includes(error.code)) throw error;
+      }
+    };
+    try {
+      await attempt('key', async () => {
+        const info = (await tornTrack('key/info')).info;
+        next.player = positive(info?.user?.id) ? info.user.id : 0;
+        next.access = typeof info?.access?.type === 'string' ? info.access.type.slice(0, 40) : '';
+        const logs = info?.access?.log;
+        next.logs = next.access === 'Full Access' || (logs?.custom_permissions === true && Array.isArray(logs.available) && logs.available.length > 0);
+      });
+      // Merits already returns earned honors and medals. Avoid downloading
+      // four more lists, including paginated totals that could be incomplete.
+      await attempt('merits', async () => {
+        const m = (await tornTrack('user/merits')).merits;
+        for (const field of ['honors','medals']) {
+          if (Number.isSafeInteger(m?.[field]) && m[field] >= 0) next[field] = {owned:m[field],total:null};
+        }
+        if (Number.isSafeInteger(m?.available) && Number.isSafeInteger(m?.used)) next.merits = { available: m.available, used: m.used };
+        else throw new Error();
+      });
+      for (const name of ['honors','medals']) {
+        if (next[name] || (name === 'honors' && next.access === 'Public Only')) continue;
+        await attempt(name, async () => {
+          const list = (await tornTrack('user/' + name))[name];
+          if (!Array.isArray(list)) throw new Error();
+          next[name] = { owned:list.length, total:null };
+        });
+      }
+      if (next.logs === false) {
+        reasons.prayer = reasons.shops = 'Needs a Full Access key to read your log.';
+      } else {
+        await attempt('prayer', async () => {
+          const types = await logFilters();
+          next.types = types;
+          const filter = types.prayer.length ? { log: types.prayer.join(',') } : types.prayerCat ? { cat: String(types.prayerCat) } : null;
+          if (!filter) { reasons.prayer = 'Torn lists no prayer log.'; return; }
+          const { entries, complete } = await readToday(filter, from);
+          next.prayed = prayerToday(entries, filter) ? true : complete ? false : null;
+        });
+        await attempt('shops', async () => {
+          const types = await logFilters();
+          next.types = types;
+          if (!types.shop.length) { reasons.shops = 'Torn lists no city shop purchase log.'; return; }
+          const { entries, complete } = await readToday({ log: types.shop.join(',') }, from);
+          next.buys = entries.reduce((total, e) => total + shopQuantity(e), 0);
+          next.buysAtLeast = !complete;
+        });
+      }
+    } catch (error) {
+      if (usedKey === trackingKey()) {
+        if (error.code === 2) forgetTrackingKey(trackReason(error));
+        else trackMessage = trackReason(error);
+      }
+    } finally {
+      delete next.logs;
+      next.reasons = reasons;
+      next.fetchedAt = Date.now();
+      // Only keep the result if the key did not change while it ran.
+      if (usedKey === trackingKey()) saveTracking({...next,cap:tracking.cap});
+      activeTrackKey = '';
+      trackBusy = false;
+      scheduleRender();
+      if (usedKey !== trackingKey() && trackingOn()) return refreshTracking(true);
+    }
+  }
+
+  // Dashboard events have no player ID. Never mix them into a keyed player's totals.
+  function effectiveDaily() {
+    const bridge = !trackingOn() && daily.day === today ? daily : {};
+    const own = trackingOn() && tracking.day === today ? tracking : {};
+    const flags = [bridge.prayed, own.prayed].filter((v) => typeof v === 'boolean');
+    const counts = [bridge.buys, own.buys].filter((v) => Number.isSafeInteger(v) && v >= 0);
+    return {
+      prayed: flags.length ? flags.includes(true) : null,
+      buys: counts.length ? Math.max(...counts) : null,
+      cap: trackingOn() ? tracking.cap : positive(bridge.cap) ? bridge.cap : tracking.cap,
+    };
+  }
+
+  // Compact progress for the top of Notices. Unknown shows as "?" with the reason; zero shows as 0.
+  function trackingRows() {
+    if (!trackingOn() && !tracking.fetchedAt) return [];
+    const t = tracking, sameDay = t.day === today, r = t.reasons || {};
+    const cell = (label, value, why) => el('div', { class: 'stat', title: why || null },
+      el('span', { class: 'stat-label', text: label }), el('span', { class: 'stat-value', text: value }));
+    const of = (v) => (v ? `${v.owned}${v.total !== null ? '/' + v.total : ''}` : '?');
+    const d = effectiveDaily();
+    const cells = [
+      cell('Merits', t.merits ? `${t.merits.available} free · ${t.merits.used} used` : '?', r.merits),
+      cell('Honors', of(t.honors), r.honors),
+      cell('Medals', of(t.medals), r.medals),
+      cell('Prayer', d.prayed === null ? '?' : d.prayed ? '✓ Today' : 'Not yet', sameDay ? r.prayer : 'Not read since midnight TCT'),
+      cell('Shop buys', d.buys === null ? '?' : `${t.buysAtLeast && sameDay && d.buys === t.buys ? '≥' : ''}${d.buys}/${d.cap}`, sameDay ? r.shops : 'Not read since midnight TCT'),
+    ];
+    const when = t.fetchedAt ? `Updated ${new Date(t.fetchedAt).toISOString().slice(11, 16)} TCT` : 'Not loaded yet';
+    const notes = [...new Set(Object.values(r))].join(' ');
+    return [el('div', { class: 'track' },
+      el('div', { class: 'track-head' }, el('span', { class: 'name', text: 'Progress' }),
+        el('span', { class: 'meta', text: trackBusy ? 'Loading…' : when }),
+        trackingOn() ? el('button', { class: 'act', type: 'button', text: 'Refresh', disabled: trackBusy, onclick: () => refreshTracking(true) }) : null),
+      el('div', { class: 'stats' }, ...cells),
+      notes ? el('p', { class: 'small muted', text: notes }) : null,
+      trackMessage ? el('p', { class: 'small', role: 'status', text: trackMessage }) : null)];
+  }
+
+  // Settings: key entry, remember, PDA key, cap and forget.
+  function trackingControls(check) {
+    const note = (text) => el('p', { class: 'small muted', text });
+    const nodes = [el('h3', { text: 'Progress tracking' }),
+      note('Minimal access shows merits, honors and medals. Prayer and city shop buys need log access. This key goes directly to api.torn.com. Hub reads your progress without sending the key to Dashboard or TTT Connect.'),
+      el('a', { href: 'https://www.torn.com/preferences.php#tab=api', target: '_blank', rel: 'noopener noreferrer', text: 'Manage keys on Torn' })];
+    if (pdaAccess) {
+      nodes.push(check(tracking.usePda, 'Use the API key set in Torn PDA', (value) => {
+        saveTracking({ ...blankTracking(), cap: tracking.cap, types: tracking.types, usePda: value });
+        trackMessage = '';
+        trackLastRun = 0;
+        if (value) refreshTracking(true); else scheduleRender();
+      }));
+    }
+    if (!(pdaAccess && tracking.usePda)) {
+      const key = el('input', { type: 'password', placeholder: 'Torn API key', 'aria-label': 'Torn API key for tracking', maxlength: 16, minlength: 16,
+        autocomplete: 'off', spellcheck: 'false', required: true });
+      const remember = canRemember ? el('input', { type: 'checkbox' }) : null;
+      nodes.push(el('form', { class: 'target', onsubmit: (event) => {
+        event.preventDefault();
+        const value = key.value.trim();
+        key.value = '';
+        useTrackingKey(value, Boolean(remember?.checked));
+      } }, key, el('button', { class: 'act primary', type: 'submit', text: trackMemoryKey ? 'Replace key' : 'Use key' })));
+      if (remember) nodes.push(el('label', { class: 'choice' }, remember, 'Remember the key on this device (Tampermonkey storage)'));
+      nodes.push(note(canRemember ? 'Without the tick the key is kept only until this tab reloads.' : 'The key is kept only until this tab reloads.'));
+    }
+    if (trackingOn() || tracking.fetchedAt) {
+      const kept = canRemember && tornKey(load(TRACK_SECRET, ''));
+      nodes.push(note(trackingOn()
+        ? `${tracking.player ? `Player ${tracking.player}` : 'Key in use'}${tracking.access ? ` · ${tracking.access}` : ''} · ${pdaAccess && tracking.usePda ? 'PDA key' : kept ? 'remembered on this device' : 'kept until this tab reloads'}`
+        : 'Figures from an earlier key are shown until you forget them.'),
+      el('button', { class: 'act', type: 'button', text: 'Forget key and figures', onclick: () => forgetTrackingKey() }));
+    }
+    const cap = el('input', { type: 'number', min: 1, max: 10000, step: 1, value: tracking.cap, 'aria-label': 'Daily city shop item cap', inputmode: 'numeric',
+      onchange: () => {
+        const n = Math.floor(Number(cap.value));
+        if (n > 0 && n <= 10000) { saveTracking({ ...tracking, cap: n }); scheduleRender(); } else cap.value = tracking.cap;
+      } });
+    nodes.push(el('label', { class: 'choice' }, 'Daily city shop item cap ', cap));
+    if (trackMessage) nodes.push(el('p', { class: 'small', role: 'status', text: trackMessage }));
+    return nodes;
+  }
+
   function reminders() {
-    const log = daily.day === today ? daily : {};
+    const log = effectiveDaily();
     const hidden = muted.day === today ? muted : {};
     const result = [];
     if (prefs.prayer && !hidden.prayer && !log.prayed)
@@ -430,7 +813,7 @@
     scanTimer = null;
     const market = /[?&]sid=itemmarket(?:&|$)/i.test(location.search) && !/view=(?:add|sell|manage)/i.test(location.hash);
     const bazaar = (location.pathname === '/bazaar.php' || /[?&]sid=bazaar(?:&|$)/i.test(location.search)) && !/add|manage|edit/i.test(location.hash);
-    if ((market || bazaar) && prefs.npc) refreshPrices();
+    if (((market || bazaar) && prefs.npc) || (listingVenue() && Object.values(prefs.pricing || {}).some(r=>r[listingVenue()]?.mv))) refreshPrices();
     const found = new Set(), cards = new Set();
     if ((market || bazaar) && (Object.keys(prefs.targets).length || (prefs.npc && prices.size))) {
       observer.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true,
@@ -481,15 +864,33 @@
     onRemoteChange(ITEMS, () => useCatalog(load(ITEMS, {})));
     onRemoteChange(TODAY, () => { daily = load(TODAY, {}); scheduleRender(); });
     onRemoteChange(MUTED, () => { muted = load(MUTED, {}); scheduleRender(); });
+    onRemoteChange(TRACK_KEY, () => {
+      if (!trackRemembered || load(TRACK_SECRET,'') !== trackMemoryKey) return;
+      tracking = loadTracking();
+      scheduleRender();
+    });
+    // Another tab forgot or replaced the remembered key: follow it, unless this tab was given its own key.
+    onRemoteChange(TRACK_SECRET, () => {
+      if (!trackRemembered) return;
+      const stored = load(TRACK_SECRET, '');
+      trackMemoryKey = tornKey(stored) ? stored : '';
+      trackRemembered = Boolean(trackMemoryKey);
+      tracking = loadTracking();
+      scheduleRender();
+    });
     let url = location.href;
     setInterval(() => {
       if (url !== location.href) { url = location.href; scheduleScan(); }
-      if (today !== dayKey()) { today = dayKey(); scheduleRender(); }
+      if (today !== dayKey()) {
+        today = dayKey();
+        scheduleRender();
+        if (panelTab === 'notices' && !document.hidden) refreshTracking();
+      }
     }, 3000);
   }
 
-  // ---- TTT Connect: opt-in sync of the companion settings (local development builds only) ----
-  // Only a copy installed from the local update server offers it, and it sends nothing until the
+  // ---- TTT Connect: opt-in sync of the companion settings ----
+  // The local and hosted services have separate sessions. Nothing is sent until the
   // player reads the disclosure and chooses Sync preferences. That one request carries the Torn API
   // key (PDA's injected key, or one typed into a masked field) to TTT Connect, which passes it to
   // Account Manager to verify the player. The Hub never stores or logs the key; it is dropped as soon
@@ -497,9 +898,10 @@
   // back unchanged, and TTT Connect's copy wins on linking and on a conflict. The device token lives
   // only in this script's Tampermonkey storage (in memory on Torn PDA). It goes only to TTT Connect,
   // in an Authorization header through GM_xmlhttpRequest, never to the page, localStorage or a URL.
-  const CONNECT_URL = 'http://127.0.0.1:3005';
-  const CONNECT_KEY = 'ttt.hub.connect.v1';
-  const connectAvailable = BASE_URL === 'http://127.0.0.1:8765' && typeof GM_xmlhttpRequest === 'function';
+  const localConnect = BASE_URL === 'http://127.0.0.1:8765';
+  const CONNECT_URL = localConnect ? 'http://127.0.0.1:3005' : 'https://ttt-connect-production.up.railway.app';
+  const CONNECT_KEY = localConnect ? 'ttt.hub.connect.v1' : 'ttt.hub.connect.railway.v1';
+  const connectAvailable = (localConnect || BASE_URL === PAGES_URL) && typeof GM_xmlhttpRequest === 'function';
   const connectPersists = hasGM && !IS_PDA;
   const PULL_EVERY = 5 * 60 * 1000;
   let connectMemory = null, connectBusy = false, connectMessage = '', pushTimer = 0, lastPull = 0;
@@ -547,7 +949,7 @@
   // TTT Connect's copy wins. Returns false when the server has no usable Hub settings yet.
   function adoptServer(doc) {
     const c = readConnect();
-    const hub = preferences(doc.preferences.hub);
+    const hub = keepPricing(preferences(doc.preferences.hub), readPrefs());
     c.revision = doc.revision;
     c.server = doc.preferences;
     if (hub) c.synced = JSON.stringify(hub);
@@ -556,6 +958,7 @@
       save(PREF, hub);
       prefs = hub;
       scheduleScan();
+      schedulePriceFill();
     }
     return Boolean(hub);
   }
@@ -625,6 +1028,7 @@
 
   // The one request that carries the API key. `apiKey` is a local value the caller has already cleared from the form.
   async function connectSync(apiKey) {
+    if (!connectAvailable) return;
     if (!TORN_KEY.test(apiKey)) { connectMessage = 'A Torn API key is 16 letters and digits.'; return; }
     let response;
     try {
@@ -687,7 +1091,7 @@
     if (!connectAvailable) return [];
     const c = readConnect();
     const note = text => el('p', { class: 'small muted', text });
-    const nodes = [el('h3', { text: 'TTT Connect · local development' })];
+    const nodes = [el('h3', { text: localConnect ? 'TTT Connect (local)' : 'TTT Connect' })];
     if (pendingLink) {
       nodes.push(el('p', { class: 'small', role: 'alert', text: `That key belongs to player ${pendingLink.playerId}, but this Hub last synced player ${c.lastPlayer}. ` +
           `Switching replaces this device's Hub settings with player ${pendingLink.playerId}'s copy, or uploads them if that account has none.` }),
@@ -695,9 +1099,9 @@
           onclick: () => { const { token, playerId } = pendingLink; connectRun(() => finishLink(token, playerId)); } }),
         el('button', { class: 'act', type: 'button', text: 'Cancel', disabled: connectBusy, onclick: () => connectRun(cancelLink) }));
     } else if (!c.token) {
-      nodes.push(note('Sync your reminders, highlights and price targets with TTT Connect running on this computer.'),
-        el('p', { class: 'small', text: 'Choosing Sync preferences sends your Torn API key once, through TTT Connect on this computer, to Account Manager to verify your Torn account. ' +
-          'The key is never saved by the Hub or on the server, and nothing is sent until you choose it.' }));
+      nodes.push(note('Sync reminders, highlights, price targets and pricing rules with ' + CONNECT_URL + '.'),
+        el('p', { class: 'small', text: 'Choosing Sync preferences sends your Torn API key once, through TTT Connect, to Account Manager to verify your Torn account. ' +
+          'The key is never saved by the Hub or on the server, and nothing is sent until you choose it. Anyone with a valid key for your player can access these preferences.' }));
       const busy = connectBusy ? 'Verifying…' : 'Sync preferences';
       if (pdaAccess) {
         nodes.push(note('Uses the API key set in Torn PDA.'),
@@ -771,7 +1175,204 @@
           updatePrefs({ targets });
         } })));
     }
+    const rules = Object.keys(prefs.pricing || {}).length;
+    nodes.push(el('h3', { text: 'Listing prices' }),
+      note(rules ? `${rules} item${rules === 1 ? '' : 's'} with synced listing prices. Hub fills empty prices on Item Market and Bazaar add pages. Choose Use $… to replace a saved price. Review and submit the listing yourself.`
+        : 'No listing prices yet. Set them on the Hub dashboard; they sync here.'));
     return nodes;
+  }
+
+  // ---- Listing price autofill (synced hub.pricing rules) ----
+  // Fills the price field of Item Market "Add listing" rows and Bazaar "Add items" rows from the player's
+  // synced rules. It never submits, never touches quantity or buy inputs, and never overwrites a price it
+  // did not put there. Each controlled field is marked data-ttt-price-rule="<itemId>:<venue>", or "manual"
+  // once the player types in it (the standalone Bazaar helper skips marked fields).
+  const PRICE_RULE_ATTR = 'data-ttt-price-rule';
+  const BAZAAR_ROWS = ['ul.items-cont li.clearfix:not(.disabled)', 'div[class*="itemsContainner___"] div[class*="item___"]',
+    'div[class*="rowItems___"] div[class*="item___"]', 'li[data-item]', '[class*="itemCard"]', '[class*="bazaarItem"]'].join(', ');
+  const MARKET_ROWS = '[class*="itemRow___"]';
+  const MARKET_VALUE = '[title="Market value" i], [aria-label="Market value" i], .rrp, [class*="rrp___"], [class*="marketValue"]';
+  const filledPrices = new WeakMap(); // price input -> { item, venue, amount } this Hub wrote
+  const priceOffers = new WeakMap();
+  function clearOffer(input) {
+    priceOffers.get(input)?.remove();
+    priceOffers.delete(input);
+  }
+  // A saved price may already be present. Let the player decide whether to replace it.
+  function offerPrice(input, row, venue, id, amount) {
+    const previous = priceOffers.get(input);
+    const signature = [venue,id,amount].join(':');
+    if (previous?.isConnected && previous.dataset.tttOffer === signature) return;
+    clearOffer(input);
+    const button = el('button', { type:'button', text:'Use ' + money(amount), title:'Apply TTT listing price' });
+    button.dataset.tttOffer = signature;
+    button.style.cssText = 'display:block;font:600 11px sans-serif;color:#dbc2f7;background:#181420;border:1px solid #786190;border-radius:4px;padding:3px 6px;margin:3px 0;cursor:pointer';
+    button.addEventListener('click', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!input.isConnected || priceTarget(input)?.row !== row || venue !== listingVenue() || String(rowId(row)) !== id) return;
+      applyPriceRule(input,row,venue,amount);
+    });
+    (input.closest('.input-money-group') || input).after(button);
+    priceOffers.set(input,button);
+  }
+  let priceTimer = 0, priceObserver = null;
+
+  // Which add page this is: 'market', 'bazaar' or ''.
+  function listingVenue() {
+    if (/[?&]sid=itemmarket(?:&|$)/i.test(location.search) && /addlisting|view=add/i.test(location.hash)) return 'market';
+    if (location.pathname === '/bazaar.php' && /(?:^|[/#?&])(?:p=)?add(?:[/#?&]|$)/i.test(location.hash)) return 'bazaar';
+    return '';
+  }
+  const inputHint = (input) => [input.name, input.id, input.placeholder, input.getAttribute('aria-label'), input.getAttribute('data-testid'), input.className].join(' ');
+  const quantityField = (input) => /(?:^|\W)(?:amount|quantity|qty)(?:\W|$)/i.test(inputHint(input));
+  function priceRows(venue) {
+    if (venue === 'market') return [...document.querySelectorAll(MARKET_ROWS)].filter((row) => !row.parentElement?.closest(MARKET_ROWS));
+    const root = document.querySelector('#bazaarRoot, .bazaar-main-wrap');
+    if (!root) return [];
+    const rows = [...root.querySelectorAll(BAZAAR_ROWS)];
+    return rows.filter((row) => !rows.some((other) => other !== row && row.contains(other)));
+  }
+  // The single visible price field of a row, or null when it can't be told apart from other inputs.
+  function rowPriceInput(row, venue) {
+    const visible = (scope) => [...scope.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])')]
+      .filter((input) => !input.disabled && !input.readOnly && !quantityField(input));
+    let found;
+    if (venue === 'market') {
+      const group = row.querySelector('[class*="priceAndTotal___"] .input-money-group, [class*="price___"] .input-money-group')
+        || row.querySelector('[class*="priceAndTotal___"], [class*="price___"]');
+      found = group ? visible(group) : [];
+      if (!found.length) found = visible(row).filter((input) => input.hasAttribute('data-money'));
+    } else {
+      const all = visible(row);
+      found = all.filter((input) => /(?:^|\W)(?:price|money|cost)(?:\W|$)/i.test(inputHint(input)));
+      if (!found.length) found = all.filter((input) => input.closest('.price, [class*="price___"], .input-money-group, [class*="inputMoney"], [class*="moneyGroup"]'));
+    }
+    return found.length === 1 ? found[0] : null;
+  }
+  function rowMarketValue(row) {
+    const marked = row.querySelectorAll(MARKET_VALUE);
+    const fields = marked.length ? marked : row.querySelectorAll('.info-main-wrap .info-wrap');
+    const values = new Set();
+    for (const field of fields) {
+      for (const match of field.textContent.matchAll(/\$\s*([\d,]+)(?![\d,.])/g)) {
+        const value = Number(match[1].replace(/,/g, ''));
+        if (positive(value)) values.add(value);
+      }
+    }
+    return values.size === 1 ? [...values][0] : 0;
+  }
+  // A venue rule to whole dollars: flat as is, or market value × basis points / 10000, nearest dollar, at least 1.
+  function rulePrice(rule, marketValue) {
+    if (positive(rule?.flat)) return rule.flat;
+    if (!Number.isInteger(rule?.mv) || !positive(marketValue)) return 0;
+    const amount = Math.max(1, Math.round(marketValue * rule.mv / 10000));
+    return Number.isSafeInteger(amount) ? amount : 0;
+  }
+  const fieldPrice = (input) => {
+    const match = input.value.trim().match(/^\$?\s*(\d{1,3}(?:,\d{3})+|\d+)$/);
+    const value = match ? Number(match[1].replace(/,/g, '')) : 0;
+    return positive(value) ? value : 0;
+  };
+  function writePrice(input, value) {
+    const text = value ? String(value) : '';
+    const set = (field) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      if (setter) setter.call(field, text); else field.value = text;
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      field.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    const group = input.closest('.input-money-group, [class*="inputMoney"], [class*="moneyGroup"]');
+    if (group) for (const hidden of group.querySelectorAll('input[type="hidden"]')) {
+      if (!quantityField(hidden) && (/^(price|money)$/i.test(hidden.name) || (!hidden.name && hidden.classList.contains('input-money')))) set(hidden);
+    }
+    set(input);
+  }
+  function forgetPrice(input) {
+    filledPrices.delete(input);
+    if (input.getAttribute(PRICE_RULE_ATTR) !== 'manual') input.removeAttribute(PRICE_RULE_ATTR);
+  }
+
+  // One row. Returns 'filled', 'kept', 'manual', 'occupied', 'no-rule', 'no-mv' or 'skipped'.
+  function applyPriceRule(input, row, venue, approvedAmount = null) {
+    if (!input || !row) return 'skipped';
+    if (input.getAttribute(PRICE_RULE_ATTR) === 'manual') return 'manual';
+    const raw = rowId(row);
+    const id = itemId(raw) ? String(raw) : '';
+    const current = fieldPrice(input);
+    let ours = filledPrices.get(input);
+    // React reused the field for another item: remove the price this Hub put there for the old one.
+    if (ours && (ours.item !== id || ours.venue !== venue)) {
+      if (current === ours.amount) writePrice(input, 0);
+      forgetPrice(input);
+      ours = null;
+      if (current) return applyPriceRule(input, row, venue);
+    }
+    if (!id) { clearOffer(input); return 'skipped'; }
+    const rule = prefs.pricing?.[id]?.[venue];
+    const mine = Boolean(ours) && current === ours.amount;
+    if (!rule) {
+      clearOffer(input);
+      if (mine) { writePrice(input, 0); forgetPrice(input); }
+      return 'no-rule';
+    }
+    const cached = Date.now() - catalogueData.updatedAt < 86400000 && prices.get(Number(id))?.marketValue;
+    const amount = rulePrice(rule, cached || rowMarketValue(row));
+    if (!amount) {
+      clearOffer(input);
+      if (mine) { writePrice(input, 0); forgetPrice(input); }
+      return 'no-mv';
+    }
+    if (!mine && input.value.trim() && input.value.trim() !== '0' && amount !== approvedAmount) {
+      if (current !== amount) offerPrice(input,row,venue,id,amount);
+      else clearOffer(input);
+      return 'occupied';
+    }
+    clearOffer(input);
+    if (current === amount) return 'kept';
+    writePrice(input, amount);
+    filledPrices.set(input, { item: id, venue, amount });
+    input.setAttribute(PRICE_RULE_ATTR, `${id}:${venue}`);
+    return 'filled';
+  }
+
+  function fillListingPrices() {
+    priceTimer = 0;
+    const venue = listingVenue();
+    if (!venue || (!Object.keys(prefs.pricing || {}).length && !document.querySelector(`[${PRICE_RULE_ATTR}],[data-ttt-offer]`))) return [];
+    const results = [];
+    for (const row of priceRows(venue)) results.push(applyPriceRule(rowPriceInput(row, venue), row, venue));
+    return results;
+  }
+  function schedulePriceFill() {
+    if (!priceTimer) priceTimer = setTimeout(fillListingPrices, 150);
+  }
+  // The price field (and its row) a trusted keystroke or the Bazaar helper's event came from, on an add page.
+  function priceTarget(node) {
+    const venue = listingVenue();
+    if (!venue || !(node instanceof HTMLInputElement)) return null;
+    const row = node.closest(venue === 'market' ? MARKET_ROWS : BAZAAR_ROWS);
+    return row && rowPriceInput(row, venue) === node ? { row, venue } : null;
+  }
+  function startPriceFill() {
+    // The player typed in a price field: it is theirs from now on.
+    document.addEventListener('input', (event) => {
+      const input = event.composedPath()[0];
+      if (event.isTrusted && priceTarget(input)) { clearOffer(input); filledPrices.delete(input); input.setAttribute(PRICE_RULE_ATTR, 'manual'); }
+    }, true);
+    // The standalone Bazaar helper asks first, synchronously, before it changes a price field.
+    document.addEventListener('ttt-hub:before-bazaar-fill', (event) => {
+      const input = event.composedPath()[0];
+      const target = priceTarget(input);
+      if (target && target.venue === 'bazaar') applyPriceRule(input, target.row, 'bazaar');
+    });
+    priceObserver = new MutationObserver(() => { if (listingVenue()) schedulePriceFill(); });
+    priceObserver.observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['src', 'data-src', 'data-item', 'data-item-id', 'data-itemid'] });
+    addEventListener('hashchange', schedulePriceFill);
+    addEventListener('popstate', schedulePriceFill);
+    onRemoteChange(PREF, schedulePriceFill);
+    onRemoteChange(ITEMS, schedulePriceFill);
+    schedulePriceFill();
   }
 
   function newerVersion(a, b) {
@@ -1081,6 +1682,13 @@
     .tag.beta { border-color: var(--beta-line); background: var(--beta-bg); color: var(--beta-text); font-weight: 750; }
     .notice { padding: 10px; border: 1px solid var(--line); border-left: 4px solid var(--info); border-radius: 10px; background: var(--surface); }
     .notice + .notice { margin-top: 6px; }
+    .track { margin-bottom: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+    .track-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+    .track-head .meta { flex: 1; }
+    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(92px, 1fr)); gap: 4px 10px; }
+    .stat { display: flex; flex-direction: column; min-width: 0; }
+    .stat-label { color: var(--muted); font-size: 11px; }
+    .stat-value { font-weight: 700; font-size: 13px; overflow-wrap: anywhere; }
     .notice .new { padding: 0 6px; border-radius: 999px; background: var(--accent); color: var(--on-accent); font-size: 10px; font-weight: 800; text-transform: uppercase; }
     .section { margin-top: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
     .section > summary { display: flex; align-items: center; gap: 6px; padding: 9px 10px; cursor: pointer; font-weight: 700; list-style: none; }
@@ -1227,7 +1835,10 @@
   }
 
   function openPanel(tab) {
-    if (tab === 'notices' && panelTab !== 'notices') freshNotices = new Set(unreadNotices().map((notice) => notice.id));
+    if (tab === 'notices' && panelTab !== 'notices') {
+      freshNotices = new Set(unreadNotices().map((notice) => notice.id));
+      refreshTracking();
+    }
     panelTab = tab;
     render();
     panel.querySelector('[aria-selected="true"]')?.focus();
@@ -1320,7 +1931,7 @@
 
   // Top of Notices: reminders, the dashboard shortcut and a Hub update, above the notices themselves.
   function noticeHeader() {
-    const nodes = reminderRows();
+    const nodes = [...trackingRows(), ...reminderRows()];
     nodes.push(el('div', { class: 'row' },
       (() => { const icon = el('div', { class: 'icon brand-tile' }); icon.innerHTML = TTT_MARK; return icon; })(),
       el('div', { class: 'info' }, el('div', { class: 'name', text: 'That Torn Tool' }), el('div', { class: 'desc', text: 'The TTT web dashboard' })),
@@ -1455,6 +2066,7 @@
 
     const nodes = [
       ...companionControls(check),
+      ...trackingControls(check),
       ...connectControls(),
       el('h3', { text: 'Theme' }),
       ...Object.keys(THEMES).map(themeChoice),
@@ -1483,6 +2095,7 @@
   // ---- Start ----
   function start() {
     startCompanion();
+    startPriceFill();
     buildUI();
     // Torn sometimes rebuilds the page body; put the button back if it goes.
     setInterval(buildUI, 3000);
