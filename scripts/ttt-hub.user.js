@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.9.1
+// @version      0.10.0
 // @description  TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -45,7 +45,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.9.1';
+  const VERSION = '0.10.0';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -349,9 +349,9 @@
   }
   // ---- Progress tracking with the player's own Torn key (independent of the Dashboard) ----
   // The key lives in memory by default (PDA's injected key is used as is). Only with an explicit tick is it
-  // remembered, and then only in this script's isolated Tampermonkey storage. It is sent to api.torn.com
-  // only, in the Authorization header, with redirects refused. It never goes into a URL, log, the page,
-  // the Dashboard bridge or TTT Connect. Only the counts below are cached, never the key or raw logs.
+  // remembered, and then only in this script's isolated Tampermonkey storage. Tracking uses api.torn.com
+  // with the Authorization header and redirects refused. An explicit sync action also sends the key once
+  // to Connect for verification. Never include it in a URL, log, page event or Dashboard bridge.
   const TRACK_KEY = 'ttt.hub.tracking.v1'; // counts, access and log-type ids (no key)
   const TRACK_SECRET = 'ttt.hub.trackingKey.v1'; // the remembered key, isolated GM storage only
   const TRACK_API = 'https://api.torn.com/v2';
@@ -643,11 +643,20 @@
       trackMessage ? el('p', { class: 'small', role: 'status', text: trackMessage }) : null)];
   }
 
+  // Only a new, explicit submission can send a tracking key to Connect.
+  async function useKeyAndSync(key, remember) {
+    if (!tornKey(key)) return useTrackingKey(key, false);
+    if (connectBusy || pendingLink) return;
+    if (linked()) await connectRun(() => connectUnlink('Changing key.'));
+    await Promise.all([useTrackingKey(key, remember), connectRun(() => connectSync(key))]);
+  }
+
   // Settings: key entry, remember, PDA key, cap and forget.
   function trackingControls(check) {
     const note = (text) => el('p', { class: 'small muted', text });
-    const nodes = [el('h3', { text: 'Progress tracking' }),
-      note('Minimal access shows merits, honors and medals. Prayer and city shop buys need log access. This key goes directly to api.torn.com. Hub reads your progress without sending the key to Dashboard or TTT Connect.'),
+    const nodes = [el('h3', { text: 'Torn API key' }),
+      connectAvailable && note('Use key & sync loads your Dashboard settings and starts tracking. TTT Connect passes your key once to Account Manager to verify your Torn ID. No account login is needed. The server never saves your key. Sync only skips tracking. Tracking only sends your key directly to Torn.'),
+      note('Minimal access shows merits, honors and medals. Prayer and city shop buys need log access.'),
       el('a', { href: 'https://www.torn.com/preferences.php#tab=api', target: '_blank', rel: 'noopener noreferrer', text: 'Manage keys on Torn' })];
     if (pdaAccess) {
       nodes.push(check(tracking.usePda, 'Use the API key set in Torn PDA', (value) => {
@@ -661,12 +670,24 @@
       const key = el('input', { type: 'password', placeholder: 'Torn API key', 'aria-label': 'Torn API key for tracking', maxlength: 16, minlength: 16,
         autocomplete: 'off', spellcheck: 'false', required: true });
       const remember = canRemember ? el('input', { type: 'checkbox' }) : null;
-      nodes.push(el('form', { class: 'target', onsubmit: (event) => {
-        event.preventDefault();
+      const submitKey = sync => {
         const value = key.value.trim();
         key.value = '';
-        useTrackingKey(value, Boolean(remember?.checked));
-      } }, key, el('button', { class: 'act primary', type: 'submit', text: trackMemoryKey ? 'Replace key' : 'Use key' })));
+        return (sync ? useKeyAndSync : useTrackingKey)(value, Boolean(remember?.checked));
+      };
+      nodes.push(el('form', { class: 'target hub-key', onsubmit: event => {
+        event.preventDefault();
+        submitKey(connectAvailable);
+      } }, key, el('button', { class: 'act primary', type: 'submit', disabled: connectBusy || !!pendingLink,
+        text: connectAvailable ? 'Use key & sync' : 'Use key' })));
+      if (connectAvailable && !linked()) nodes.push(el('button', { class: 'act', type: 'button', text: 'Sync only',
+        disabled: connectBusy || !!pendingLink, onclick: () => {
+          const value = key.value.trim();
+          key.value = '';
+          connectRun(() => connectSync(value));
+        } }));
+      if (connectAvailable) nodes.push(el('button', { class: 'act', type: 'button', text: 'Tracking only',
+        disabled: connectBusy || !!pendingLink, onclick: () => submitKey(false) }));
       if (remember) nodes.push(el('label', { class: 'choice' }, remember, 'Remember the key on this device (Tampermonkey storage)'));
       nodes.push(note(canRemember ? 'Without the tick the key is kept only until this tab reloads.' : 'The key is kept only until this tab reloads.'));
     }
@@ -891,9 +912,9 @@
 
   // ---- TTT Connect: opt-in sync of the companion settings ----
   // The local and hosted services have separate sessions. Nothing is sent until the
-  // player reads the disclosure and chooses Sync preferences. That one request carries the Torn API
+  // player reads the disclosure and chooses Load preferences. That one request carries the Torn API
   // key (PDA's injected key, or one typed into a masked field) to TTT Connect, which passes it to
-  // Account Manager to verify the player. The Hub never stores or logs the key; it is dropped as soon
+  // Account Manager to verify the player. Sync never stores or logs the key; its copy is dropped as soon
   // as the request is sent. Just the "hub" preference is synced. Other keys on the server are sent
   // back unchanged, and TTT Connect's copy wins on linking and on a conflict. The device token lives
   // in Tampermonkey storage or encrypted for Torn PDA when supported. It goes only to TTT Connect,
@@ -971,7 +992,7 @@
       session = JSON.parse(new TextDecoder().decode(bytes));
       if (!positive(session.playerId) || !/^[A-Za-z0-9_-]{43}$/.test(session.token)) throw Error();
     } catch (_) {
-      connectMessage = 'Could not restore this session with the current PDA key. Choose Sync preferences to reconnect.';
+      connectMessage = 'Could not restore this session with the current PDA key. Choose Load preferences to reconnect.';
       return;
     }
     pdaSaved = true;
@@ -1040,7 +1061,7 @@
   const unlinkedState = c => ({ ...blankConnect(), lastPlayer: c.playerId || c.lastPlayer });
   async function lostLink() {
     writeConnect(unlinkedState(readConnect()));
-    connectMessage = 'TTT Connect no longer accepts this device. Choose Sync preferences to link again.';
+    connectMessage = 'TTT Connect no longer accepts this device. Choose Load preferences to link again.';
     await forgetPdaSession();
   }
 
@@ -1110,7 +1131,7 @@
     await connectPull(); // TTT Connect's copy wins on linking; an empty account gets this device's settings
   }
 
-  // The one request that carries the API key. `apiKey` is a local value the caller has already cleared from the form.
+  // The only Connect request that carries the API key. `apiKey` is a local value the caller has already cleared from the form.
   async function connectSync(apiKey) {
     if (!connectAvailable) return;
     if (!TORN_KEY.test(apiKey)) { connectMessage = 'A Torn API key is 16 letters and digits.'; return; }
@@ -1121,7 +1142,12 @@
       apiKey = '';
     }
     const token = response.data?.token, playerId = response.data?.playerId;
-    if (response.status < 200 || response.status >= 300) throw new Error(`TTT Connect could not verify that key (HTTP ${response.status})${safeCode(response.data)}. Nothing was synced.`);
+    if (response.status < 200 || response.status >= 300) {
+      if (response.data?.error === 'torn_key_rejected') throw new Error('Torn declined this key. Check that it is active.');
+      if (['accounts_origin_refused','sync_route_unavailable','sync_request_invalid'].includes(response.data?.error))
+        throw new Error('Sync service configuration error' + safeCode(response.data) + '. Your settings are unchanged.');
+      throw new Error(`TTT Connect could not verify that key (HTTP ${response.status})${safeCode(response.data)}. Nothing was synced.`);
+    }
     if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token) || !positive(playerId)) throw new Error('TTT Connect sent an unexpected reply. Nothing was synced.');
     const last = readConnect().lastPlayer;
     if (last && last !== playerId) {
@@ -1203,23 +1229,13 @@
           onclick: () => { const { token, playerId } = pendingLink; connectRun(() => finishLink(token, playerId)); } }),
         el('button', { class: 'act', type: 'button', text: 'Cancel', disabled: connectBusy, onclick: () => connectRun(cancelLink) }));
     } else if (!c.token) {
-      nodes.push(note('Sync reminders, highlights, buy ceilings and sell prices with ' + CONNECT_URL + '.'),
-        el('p', { class: 'small', text: 'Choosing Sync preferences sends your Torn API key once, through TTT Connect, to Account Manager to verify your Torn account. ' +
-          'The key is never saved by the Hub or on the server, and nothing is sent until you choose it. Anyone with a valid key for your player can access these preferences.' }));
-      const busy = connectBusy ? 'Verifying…' : 'Sync preferences';
-      if (pdaAccess) {
-        nodes.push(note(pdaRemember ? 'Uses your PDA key once to link. Hub encrypts the device session with your PDA key so sync resumes when you reopen Torn. Stop syncing removes it.' : 'Uses your PDA key. This device can only sync until the page reloads.'),
-          el('button', { class: 'act primary', type: 'button', text: busy, disabled: connectBusy, onclick: () => connectRun(() => connectSync(pdaKey)) }));
-      } else {
-        const key = el('input', { type: 'password', placeholder: 'Torn API key', 'aria-label': 'Torn API key', maxlength: 16, minlength: 16,
-          autocomplete: 'off', spellcheck: 'false', required: true });
-        nodes.push(el('form', { class: 'target', onsubmit: (event) => {
-          event.preventDefault();
-          const value = key.value.trim();
-          key.value = '';
-          connectRun(() => connectSync(value));
-        } }, key, el('button', { class: 'act primary', type: 'submit', text: busy, disabled: connectBusy })),
-        note('The key is used for this one check and then forgotten.'));
+      const availableKey = pdaAccess ? pdaKey : trackingKey();
+      nodes.push(note('On Dashboard, choose Tools > TTT Hub > Setup Sync. Use a key for that Torn player here to load reminders, highlights and prices. Dashboard can be closed.'));
+      if (tornKey(availableKey)) {
+        nodes.push(note('Loading preferences sends this key once through TTT Connect to Account Manager for verification. The server never stores the key. Any valid key for this player can access these preferences.'),
+          el('button', { class: 'act primary', type: 'button', disabled: connectBusy,
+            text: connectBusy ? 'Verifying...' : pdaAccess ? 'Load preferences with PDA key' : 'Load preferences with current key',
+            onclick: () => connectRun(() => connectSync(availableKey)) }));
       }
     } else {
       const last = confirmedToken === c.token && confirmedAt ? new Date(confirmedAt).toLocaleString() : '';
@@ -1821,6 +1837,7 @@
     .x { border: 0; background: none; color: var(--muted); font: inherit; font-size: 16px; line-height: 1; cursor: pointer; padding: 2px 4px; }
     .x:hover { color: var(--text); }
     .target { display:grid; grid-template-columns: 1fr 1.4fr auto; gap:5px; margin-bottom:8px; }
+    .target.hub-key { grid-template-columns:minmax(0,1fr) auto; }
     .target input { min-width:0; font:inherit; background:var(--surface); color:var(--text); border:1px solid var(--line-strong); border-radius:8px; padding:6px; }
     .choice { display: flex; align-items: center; gap: 8px; min-height: 32px; cursor: pointer; }
     .choice input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
@@ -2179,9 +2196,9 @@
       el('input', { type: 'checkbox', checked, onchange: (event) => onchange(event.target.checked) }), label);
 
     const nodes = [
-      ...companionControls(check),
-      ...trackingControls(check),
       ...connectControls(),
+      ...trackingControls(check),
+      ...companionControls(check),
       el('h3', { text: 'Theme' }),
       ...Object.keys(THEMES).map(themeChoice),
       el('h3', { text: 'Button position' }),
