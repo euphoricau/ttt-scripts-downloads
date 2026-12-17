@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.12.0
+// @version      0.12.1
 // @description  TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -43,7 +43,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.12.0';
+  const VERSION = '0.12.1';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -886,7 +886,11 @@
   const localConnect = BASE_URL === 'http://127.0.0.1:8765';
   const CONNECT_URL = localConnect ? 'http://127.0.0.1:3005' : 'https://ttt-connect-production.up.railway.app';
   const CONNECT_KEY = localConnect ? 'ttt.hub.connect.v1' : 'ttt.hub.connect.railway.v1';
-  const connectAvailable = (localConnect || BASE_URL === PAGES_URL) && typeof GM_xmlhttpRequest === 'function';
+  // Torn PDA normally provides GM_xmlhttpRequest through its GMforPDA layer. When that layer is missing
+  // (older PDA, or skipped because another script defined GM first), PDA's own HTTP handlers are used.
+  const hasGMRequest = typeof GM_xmlhttpRequest === 'function';
+  const pdaHttp = !hasGMRequest && IS_PDA;
+  const connectAvailable = (localConnect || BASE_URL === PAGES_URL) && (hasGMRequest || pdaHttp);
   const connectPersists = hasGM && !IS_PDA && !pdaAccess;
   const PULL_EVERY = 5 * 60 * 1000;
   let connectMemory = null, connectBusy = false, connectMessage = '', pushTimer = 0, lastPull = 0;
@@ -999,11 +1003,36 @@
   }
   const validDoc = data => plainObject(data) && Number.isSafeInteger(data.revision) && data.revision >= 0 && plainObject(data.preferences);
 
+  const PDA_HANDLERS = { GET: 'PDA_httpGet', POST: 'PDA_httpPost', PUT: 'PDA_httpPut', DELETE: 'PDA_httpDelete', PATCH: 'PDA_httpPatch' };
+  async function pdaRequest(method, url, headers, data, timeout) {
+    if (window.__PDA_platformReadyPromise) await window.__PDA_platformReadyPromise;
+    const bridge = window.flutter_inappwebview;
+    if (typeof bridge?.callHandler !== 'function') throw new Error('Torn PDA did not offer network access. Update Torn PDA.');
+    const args = method === 'GET' || method === 'DELETE' ? [url, headers] : [url, headers, data ?? ''];
+    let timer = 0;
+    const timedOut = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('TTT Connect timed out. Your settings stay on this device.')), timeout); });
+    try {
+      const response = await Promise.race([bridge.callHandler(PDA_HANDLERS[method], ...args), timedOut]);
+      if (!response || typeof response.status !== 'number') throw new Error(`This Torn PDA version can't send ${method} requests. Update Torn PDA.`);
+      return response;
+    } finally { clearTimeout(timer); }
+  }
+
   function connectRequest(method, path, { body, token } = {}) {
+    const headers = { Accept: 'application/json' };
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    if (token) headers.Authorization = 'Bearer ' + token;
+    const parse = (response) => {
+      let data = null;
+      try { data = response.responseText ? JSON.parse(response.responseText) : null; } catch (_) { data = null; }
+      return { status: response.status, data };
+    };
+    if (pdaHttp) {
+      return pdaRequest(method, CONNECT_URL + path, headers, body === undefined ? undefined : JSON.stringify(body), 10000).then(parse, (error) => {
+        throw new Error(/Update Torn PDA|timed out/.test(error?.message) ? error.message : 'TTT Connect is not reachable. Your settings stay on this device.');
+      });
+    }
     return new Promise((resolve, reject) => {
-      const headers = { Accept: 'application/json' };
-      if (body !== undefined) headers['Content-Type'] = 'application/json';
-      if (token) headers.Authorization = 'Bearer ' + token;
       GM_xmlhttpRequest({
         method, url: CONNECT_URL + path, headers, timeout: 10000, anonymous: true, redirect: 'error',
         data: body === undefined ? undefined : JSON.stringify(body),
