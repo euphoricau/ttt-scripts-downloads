@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.12.1
+// @version      0.12.3
 // @description  TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -43,7 +43,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.12.1';
+  const VERSION = '0.12.3';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -1462,9 +1462,13 @@
   }
 
   // One row. Returns 'filled', 'kept', 'manual', 'occupied', 'no-rule', 'no-mv' or 'skipped'.
-  function applyPriceRule(input, row, venue, approvedAmount = null) {
+  // force: the player pressed AutoFill, so a rule price replaces whatever is in the field, typed or not.
+  function applyPriceRule(input, row, venue, approvedAmount = null, force = false) {
     if (!input || !row) return 'skipped';
-    if (input.getAttribute(PRICE_RULE_ATTR) === 'manual') return 'manual';
+    if (input.getAttribute(PRICE_RULE_ATTR) === 'manual') {
+      if (!force) return 'manual';
+      input.removeAttribute(PRICE_RULE_ATTR);
+    }
     const raw = rowId(row);
     const id = itemId(raw) ? String(raw) : '';
     const current = fieldPrice(input);
@@ -1491,7 +1495,7 @@
       if (mine) { writePrice(input, 0); forgetPrice(input); }
       return 'no-mv';
     }
-    if (!mine && input.value.trim() && input.value.trim() !== '0' && amount !== approvedAmount) {
+    if (!force && !mine && input.value.trim() && input.value.trim() !== '0' && amount !== approvedAmount) {
       if (current !== amount) offerPrice(input,row,venue,id,amount);
       else clearOffer(input);
       return 'occupied';
@@ -1504,9 +1508,47 @@
     return 'filled';
   }
 
+  // TTT AutoFill button beside Torn's "Add to market": applies every rule now, replacing typed prices too.
+  const normalText = node => (node.textContent || node.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const addToMarketButton = () => [...document.querySelectorAll('button, input[type="submit"], input[type="button"], a')]
+    .find(node => normalText(node) === 'add to market' && node.getClientRects().length);
+  let autoFillButton = null;
+  function autoFillAll(button) {
+    const venue = listingVenue();
+    if (!venue) return;
+    if (!Object.keys(prefs.pricing || {}).length) {
+      button.lastChild.textContent = 'No price rules';
+      button.title = 'Set listing prices in Dashboard > Finance > Pricing, then sync.';
+    } else {
+      const results = priceRows(venue).map(row => applyPriceRule(rowPriceInput(row, venue), row, venue, null, true));
+      const filled = results.filter(r => r === 'filled' || r === 'kept').length;
+      button.lastChild.textContent = filled ? `Filled ${filled}` : 'Nothing to fill';
+    }
+    clearTimeout(button._reset);
+    button._reset = setTimeout(() => { button.lastChild.textContent = 'AutoFill'; }, 2500);
+  }
+  function placeAutoFill(venue) {
+    if (venue !== 'market') { autoFillButton?.remove(); return; }
+    const anchor = addToMarketButton();
+    if (!anchor || (autoFillButton?.isConnected && autoFillButton.parentElement === anchor.parentElement)) return;
+    autoFillButton?.remove();
+    const button = el('button', { type: 'button', title: 'Fill every listing price from your TTT pricing rules' });
+    button.dataset.tttAutofill = '1';
+    button.innerHTML = TTT_MARK;
+    button.append(el('span', { text: 'AutoFill' }));
+    button.style.cssText = 'float:right;display:inline-flex;align-items:center;gap:7px;height:34px;margin:0 6px 0 10px;padding:0 12px;'
+      + 'background:#101118;color:#dbc2f7;border:1px solid #941cf1;border-radius:6px;font:700 13px Arial,sans-serif;'
+      + 'letter-spacing:.04em;text-transform:uppercase;cursor:pointer;box-shadow:0 0 0 1px #000';
+    button.querySelector('svg').style.cssText = 'width:30px;height:auto;display:block';
+    button.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); autoFillAll(button); });
+    anchor.parentElement.prepend(button);
+    autoFillButton = button;
+  }
+
   function fillListingPrices() {
     priceTimer = 0;
     const venue = listingVenue();
+    placeAutoFill(venue);
     if (!venue || (!Object.keys(prefs.pricing || {}).length && !document.querySelector(`[${PRICE_RULE_ATTR}],[data-ttt-offer]`))) return [];
     const results = [];
     for (const row of priceRows(venue)) results.push(applyPriceRule(rowPriceInput(row, venue), row, venue));
