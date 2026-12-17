@@ -1,13 +1,11 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.10.0
+// @version      0.11.0
 // @description  TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
 // @match        https://torn.com/*
-// @match        https://that-torn-tool.onrender.com/*
-// @include      http://127.0.0.1:3003/*
 // @updateURL     https://euphoricau.github.io/ttt-scripts-downloads/scripts/ttt-hub.meta.js
 // @downloadURL   https://euphoricau.github.io/ttt-scripts-downloads/scripts/ttt-hub.user.js
 // @run-at       document-start
@@ -45,7 +43,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.10.0';
+  const VERSION = '0.11.0';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -143,8 +141,8 @@
   const cleanText = (value, max) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
   const validId = (id) => typeof id === 'string' && /^[a-z0-9][a-z0-9-]{0,47}$/.test(id);
   const httpsUrl = (value) => { try { const url = new URL(value); return url.protocol === 'https:' || BASE_URL.startsWith('http://127.0.0.1') ? url.href : ''; } catch (_) { return ''; } };
-  // Companion data lives in a separate, narrowly scoped store. Only the Dashboard
-  // branch speaks these events. Never expose the manager's general storage to a page.
+  // Companion data lives in a separate, narrowly scoped store. Shared preferences arrive only through a
+  // verified TTT Connect session; no page (the Dashboard included) can read or write them through events.
   const PREF = 'ttt.hub.companion.v1';
   const ITEMS = 'ttt.hub.items.v1';
   const destinations = new Set(['Mexico', 'Hawaii', 'South Africa', 'Japan', 'China', 'Argentina',
@@ -153,7 +151,7 @@
   countriesByName.set('united arab emirates', 'UAE');
   const validExport = item => destinations.has(item?.exportCountry) && positive(item.exportSell);
   const hasQuotes = item => positive(item.sell) || validExport(item);
-  const TODAY = 'ttt.hub.daily.v1';
+  const LEGACY_DAILY = 'ttt.hub.daily.v1'; // 0.10 and older: progress the Dashboard pushed. Cleared on start.
   const MUTED = 'ttt.hub.dismissed.v1';
   const dayKey = () => new Date().toISOString().slice(0, 10);
   const positive = n => Number.isSafeInteger(n) && n > 0;
@@ -202,59 +200,19 @@
     }
     return result;
   }
-  // A copy without pricing (an older Dashboard or server) keeps the rules already here. An empty object clears them.
+  // A copy without pricing (an older server copy) keeps the rules already here. An empty object clears them.
   const keepPricing = (next, current) => (next && !Object.hasOwn(next, 'pricing') && current?.pricing ? { ...next, pricing: current.pricing } : next);
   const readPrefs = () => preferences(load(PREF, null)) ||
     { updatedAt: 0, prayer: false, shops: false, npc: true, targets: {} };
 
-  function bridge() {
-    if (!hasGM) return;
-    const reply = () => send('ttt-hub:state', { version: 1, settings: readPrefs() });
-    const receive = (type, fn) => document.addEventListener('ttt-hub:' + type, event => {
-      const data = parseDetail(event.detail);
-      if (data) fn(data);
-    });
-    document.addEventListener('ttt-hub:pull', reply);
-    onRemoteChange(PREF, reply);
-    receive('save', data => {
-      const next = keepPricing(preferences(data), readPrefs());
-      if (next && next.updatedAt >= readPrefs().updatedAt) {
-        save(PREF, next);
-        if (readPrefs().updatedAt === next.updatedAt) reply();
-      }
-    });
-    receive('catalog', data => {
-      if (!timestamp(data.updatedAt) || !Array.isArray(data.items) || data.items.length > 10000 ||
-          data.updatedAt <= (load(ITEMS, null)?.updatedAt || 0)) return;
-      const items = data.items.filter(i => itemId(i?.id) && typeof i.name === 'string')
-        .map(i => ({
-          id: Number(i.id), name: cleanText(i.name, 100), sell: positive(i.sell) ? i.sell : 0,
-          exportSell: validExport(i) ? i.exportSell : 0, exportCountry: validExport(i) ? i.exportCountry : '',
-          ...(positive(i.marketValue) ? { marketValue: i.marketValue } : {})
-        }));
-      if (items.length) save(ITEMS, { updatedAt: data.updatedAt, items });
-    });
-    receive('daily', data => {
-      if (data.day !== dayKey()) return;
-      const daily = {
-        day: data.day, prayed: typeof data.prayed === 'boolean' ? data.prayed : null,
-        buys: Number.isSafeInteger(data.buys) && data.buys >= 0 ? data.buys : null,
-        cap: positive(data.cap) ? data.cap : 100
-      };
-      if (JSON.stringify(load(TODAY, null)) !== JSON.stringify(daily)) save(TODAY, daily);
-    });
-    reply();
-  }
-
-  if (['https://that-torn-tool.onrender.com', 'http://127.0.0.1:3003'].includes(location.origin)) {
-    bridge();
-    return;
-  }
   if (!['https://www.torn.com', 'https://torn.com'].includes(location.origin)) return;
   let prefs = readPrefs();
-  let daily = load(TODAY, {});
   let muted = load(MUTED, {});
-  let catalogueData = load(ITEMS, {});
+  // Shop prices come only from Torn itself. A catalogue the Dashboard handed over (0.10 and older) is dropped.
+  const tornCatalogue = data => (data?.source === 'torn' ? data : {});
+  if (load(ITEMS, null)?.items && load(ITEMS, null).source !== 'torn') save(ITEMS, {});
+  if (load(LEGACY_DAILY, null)) save(LEGACY_DAILY, null);
+  let catalogueData = tornCatalogue(load(ITEMS, {}));
   let prices = new Map(catalogueData.items?.map(i => [i.id, i]));
   function nameIndex() {
     const index = new Map();
@@ -268,7 +226,7 @@
   let today = dayKey();
   const companionUrl = (BASE_URL.startsWith('http://127.0.0.1:8765') ? 'http://127.0.0.1:3003/' : DASHBOARD_URL) + '#hub';
   // Torn PDA injects this placeholder at runtime. Keep it out of storage,
-  // URLs, DOM events and the Dashboard. Tracking requires separate opt-in.
+  // URLs and DOM events. Tracking requires separate opt-in.
   const pdaKey = '###PDA-APIKEY###';
   const pdaAccess = /^[a-zA-Z0-9]{16}$/.test(pdaKey);
   const hasPayouts = () => catalogueData.items?.some(hasQuotes);
@@ -306,24 +264,28 @@
     scheduleScan();
     scheduleRender();
   }
+  // Public item data straight from api.torn.com, with PDA's key or the player's own tracking key in the
+  // Authorization header only. Nothing else supplies prices.
+  const priceKey = () => (pdaAccess ? pdaKey : trackingOn() ? trackingKey() : '');
   async function refreshPrices(force = false) {
-    if (!pdaAccess || loadingPrices || Date.now() < retryAt) return;
+    const key = priceKey();
+    if (!tornKey(key) || loadingPrices || Date.now() < retryAt) return;
     if (!force && catalogueData.items?.[0]?.exportSell !== undefined && hasPayouts() &&
         (!prefs.pricing || catalogueData.items.some(i=>i.marketValue)) && Date.now() - catalogueData.updatedAt < 86400000) return;
     loadingPrices = true;
     retryAt = Date.now() + 60000;
     try {
       const response = await fetch('https://api.torn.com/v2/torn/items?comment=TTTHub', {
-        headers: { Authorization: 'ApiKey ' + pdaKey }, credentials: 'omit', redirect: 'error'
+        headers: { Authorization: 'ApiKey ' + key }, credentials: 'omit', redirect: 'error'
       });
       const data = await response.json();
       const items = shopItems(data?.items);
       if (!response.ok || !items.some(hasQuotes)) throw new Error();
-      const next = { updatedAt: Date.now(), items };
+      const next = { source: 'torn', updatedAt: Date.now(), items };
       save(ITEMS, next);
       useCatalog(next);
     } catch {
-      priceMessage = 'Could not load Torn shop prices. Check your PDA key and retry in a minute.';
+      priceMessage = 'Could not load Torn shop prices. Check your Torn key and retry in a minute.';
     } finally {
       loadingPrices = false;
       scheduleRender();
@@ -334,9 +296,9 @@
     if (loadingPrices) return 'Loading Torn shop prices…';
     if (hasPayouts()) return catalogueData.items.filter(i => i.sell > 0).length +
       ' NPC · ' + catalogueData.items.filter(validExport).length + ' Export · ' + new Date(catalogueData.updatedAt).toLocaleDateString();
-    if (pdaAccess) return 'Open the Item Market or a bazaar to load shop prices.';
+    if (tornKey(priceKey())) return 'Open the Item Market or a bazaar to load shop prices.';
     if (IS_PDA) return 'No shop prices. Set a Torn key in PDA and reload this tab.';
-    return 'Open the Hub dashboard and connect a Torn key to load shop prices.';
+    return 'No shop prices. Add a Torn API key below to load them from Torn.';
   }
 
   function updatePrefs(changes) {
@@ -347,11 +309,11 @@
     scheduleRender();
     connectChanged();
   }
-  // ---- Progress tracking with the player's own Torn key (independent of the Dashboard) ----
+  // ---- Progress tracking with the player's own Torn key ----
   // The key lives in memory by default (PDA's injected key is used as is). Only with an explicit tick is it
   // remembered, and then only in this script's isolated Tampermonkey storage. Tracking uses api.torn.com
   // with the Authorization header and redirects refused. An explicit sync action also sends the key once
-  // to Connect for verification. Never include it in a URL, log, page event or Dashboard bridge.
+  // to Connect for verification. Never include it in a URL, log or page event.
   const TRACK_KEY = 'ttt.hub.tracking.v1'; // counts, access and log-type ids (no key)
   const TRACK_SECRET = 'ttt.hub.trackingKey.v1'; // the remembered key, isolated GM storage only
   const TRACK_API = 'https://api.torn.com/v2';
@@ -604,16 +566,13 @@
     }
   }
 
-  // Dashboard events have no player ID. Never mix them into a keyed player's totals.
+  // Today's progress comes only from this Hub's own Torn reads, for the key in use.
   function effectiveDaily() {
-    const bridge = !trackingOn() && daily.day === today ? daily : {};
     const own = trackingOn() && tracking.day === today ? tracking : {};
-    const flags = [bridge.prayed, own.prayed].filter((v) => typeof v === 'boolean');
-    const counts = [bridge.buys, own.buys].filter((v) => Number.isSafeInteger(v) && v >= 0);
     return {
-      prayed: flags.length ? flags.includes(true) : null,
-      buys: counts.length ? Math.max(...counts) : null,
-      cap: trackingOn() ? tracking.cap : positive(bridge.cap) ? bridge.cap : tracking.cap,
+      prayed: typeof own.prayed === 'boolean' ? own.prayed : null,
+      buys: Number.isSafeInteger(own.buys) && own.buys >= 0 ? own.buys : null,
+      cap: tracking.cap,
     };
   }
 
@@ -882,8 +841,7 @@
     addEventListener('hashchange', scheduleScan);
     addEventListener('popstate', scheduleScan);
     onRemoteChange(PREF, () => { prefs = readPrefs(); scheduleScan(); scheduleRender(); connectChanged(true); });
-    onRemoteChange(ITEMS, () => useCatalog(load(ITEMS, {})));
-    onRemoteChange(TODAY, () => { daily = load(TODAY, {}); scheduleRender(); });
+    onRemoteChange(ITEMS, () => useCatalog(tornCatalogue(load(ITEMS, {}))));
     onRemoteChange(MUTED, () => { muted = load(MUTED, {}); scheduleRender(); });
     onRemoteChange(TRACK_KEY, () => {
       if (!trackRemembered || load(TRACK_SECRET,'') !== trackMemoryKey) return;
@@ -941,9 +899,22 @@
     if (!plainObject(c.server)) c.server = {};
     return c;
   }
+  // Where the session itself cannot be stored in plain form (PDA), keep only the last synced copy, its
+  // revision and player, so pending edits survive a reload. Preferences only: never the key or the token.
+  const BASE_KEY = CONNECT_KEY + '.base.v1';
   function writeConnect(c) {
-    if (connectPersists) save(CONNECT_KEY, c);
-    else connectMemory = c;
+    if (connectPersists) { save(CONNECT_KEY, c); return; }
+    connectMemory = c;
+    if (!hasGM) return;
+    const base = c.token && c.playerId && c.synced ? { playerId: c.playerId, revision: c.revision, synced: c.synced, server: c.server } : null;
+    if (JSON.stringify(load(BASE_KEY, null)) !== JSON.stringify(base)) save(BASE_KEY, base);
+  }
+  // The saved base for a restored session, only if it belongs to the same player.
+  function savedBase(playerId) {
+    const base = hasGM && !connectPersists ? load(BASE_KEY, null) : null;
+    if (!plainObject(base) || base.playerId !== playerId || typeof base.synced !== 'string' ||
+        !Number.isSafeInteger(base.revision) || base.revision < 0 || !plainObject(base.server)) return {};
+    return { revision: base.revision, synced: base.synced, server: base.server };
   }
   // PDA may back GM storage with page storage. Seal just the revocable session
   // with the injected key; never persist the API key or a plaintext bearer.
@@ -996,7 +967,8 @@
       return;
     }
     pdaSaved = true;
-    writeConnect({...blankConnect(),optIn:true,token:session.token,playerId:session.playerId,lastPlayer:session.playerId});
+    writeConnect({...blankConnect(),optIn:true,token:session.token,playerId:session.playerId,lastPlayer:session.playerId,
+      ...savedBase(session.playerId)});
     await connectPull();
   }
   const linked = () => connectAvailable && readConnect().optIn && Boolean(readConnect().token);
@@ -1040,19 +1012,45 @@
     });
   }
 
-  // TTT Connect's copy wins. Returns false when the server has no usable Hub settings yet.
+  // Edits made here since the last sync (base -> local) are laid over the server copy, field by field and
+  // item by item. Where the server changed the same field too, the server copy wins.
+  function mergePrefs(base, local, server) {
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    const result = { ...server, targets: { ...server.targets } };
+    for (const k of ['prayer', 'shops', 'npc']) if (local[k] !== base[k] && server[k] === base[k]) result[k] = local[k];
+    for (const field of ['targets', 'pricing']) {
+      const b = base[field] || {}, l = local[field] || {}, sv = server[field] || {};
+      const out = { ...sv };
+      for (const id of new Set([...Object.keys(b), ...Object.keys(l)])) {
+        if (same(l[id], b[id]) || !same(sv[id], b[id])) continue;
+        if (l[id] === undefined) delete out[id]; else out[id] = l[id];
+      }
+      if (field === 'targets' || server.pricing || Object.keys(out).length || local.pricing) result[field] = out;
+    }
+    if (Object.keys(result.targets).length > 200 || Object.keys(result.pricing || {}).length > 200) return server;
+    result.updatedAt = Math.min(Math.max(server.updatedAt + 1, local.updatedAt, Date.now()), Date.now() + 60000);
+    return preferences(result) || server;
+  }
+  // TTT Connect's copy wins, with this device's unsynced edits kept on top where they don't clash.
+  // Returns false when the server has no usable Hub settings yet.
   function adoptServer(doc) {
     const c = readConnect();
-    const hub = keepPricing(preferences(doc.preferences.hub), readPrefs());
+    const local = readPrefs();
+    const hub = keepPricing(preferences(doc.preferences.hub), local);
+    let base = null;
+    try { base = c.synced ? preferences(JSON.parse(c.synced)) : null; } catch (_) { base = null; }
+    const pending = base && JSON.stringify(local) !== c.synced;
     c.revision = doc.revision;
     c.server = doc.preferences;
     if (hub) c.synced = JSON.stringify(hub);
     writeConnect(c); // before saving PREF, so other tabs see it as already synced
-    if (hub && JSON.stringify(readPrefs()) !== c.synced) {
-      save(PREF, hub);
-      prefs = hub;
+    const next = hub && pending ? mergePrefs(base, local, hub) : hub;
+    if (next && JSON.stringify(local) !== JSON.stringify(next)) {
+      save(PREF, next);
+      prefs = next;
       scheduleScan();
       schedulePriceFill();
+      scheduleRender();
     }
     return Boolean(hub);
   }
@@ -1073,8 +1071,9 @@
     if (readConnect().token !== c.token) return;
     if (response.status === 401) { await lostLink(); return; }
     if (response.status !== 200 || !validDoc(response.data)) throw new Error(`TTT Connect sent an unexpected reply (HTTP ${response.status}).`);
-    if (adoptServer(response.data)) confirmSync(c.token);
-    else if (depth < 2) await connectPush(depth + 1);
+    const adopted = adoptServer(response.data);
+    if (adopted && JSON.stringify(readPrefs()) === readConnect().synced) confirmSync(c.token);
+    else if (depth < 2) await connectPush(depth + 1); // local edits on top of the server copy, or a first upload
     else throw new Error('Could not confirm settings. Try Sync now.');
   }
 
@@ -1089,7 +1088,7 @@
     if (readConnect().token !== c.token) return;
     if (response.status === 401) { await lostLink(); return; }
     if (response.status === 409) {
-      connectMessage = 'Changed on another device. Using the TTT Connect copy.';
+      // Changed elsewhere since this device's last sync: read it, keep non-clashing edits, then retry.
       if (depth < 2) await connectPull(depth + 1);
       else throw new Error('Settings changed again. Try Sync now.');
       return;
@@ -1101,10 +1100,13 @@
     next.synced = JSON.stringify(hub);
     writeConnect(next);
     confirmSync(c.token);
+    connectMessage = '';
   }
 
+  let connectQueued = false;
   async function connectRun(task) {
-    if (!connectAvailable || connectBusy) return;
+    if (!connectAvailable) return;
+    if (connectBusy) { connectQueued = true; return; }
     connectBusy = true;
     connectMessage = '';
     scheduleRender();
@@ -1116,8 +1118,11 @@
     } finally {
       connectBusy = false;
       scheduleRender();
+      // Edits made while a request ran are saved next, without waiting for a manual Sync now.
+      if (connectQueued) { connectQueued = false; if (pendingEdits()) connectChanged(); }
     }
   }
+  const pendingEdits = () => linked() && JSON.stringify(readPrefs()) !== readConnect().synced;
 
   const TORN_KEY = /^[A-Za-z0-9]{16}$/;
   // Only short error codes from TTT Connect are shown; nothing else from the reply reaches the page.
@@ -1186,10 +1191,10 @@
     pushTimer = setTimeout(() => connectRun(connectPush), 1500);
   }
 
+  // Reopening, reconnecting or starting reads the server copy first, then uploads any edits kept here.
   function connectWake() {
     if (!linked() || document.hidden) return;
-    if (JSON.stringify(readPrefs()) !== readConnect().synced) connectChanged();
-    else if (Date.now() - lastPull > 60000) connectRun(connectPull);
+    if (pendingEdits() || Date.now() - lastPull > 60000) return connectRun(connectPull);
   }
 
   function connectStart() {
@@ -1212,7 +1217,8 @@
       if (!document.hidden && pdaAccess) lastPull = 0;
       connectWake();
     });
-    setInterval(() => { if (Date.now() - lastPull >= PULL_EVERY) connectWake(); }, 60000);
+    // Unsaved edits (after an outage, say) retry every minute; otherwise check for changes every few minutes.
+    setInterval(() => { if (pendingEdits() || Date.now() - lastPull >= PULL_EVERY) connectWake(); }, 60000);
     if (pdaRemember) connectRun(restorePdaSession);
     else connectWake();
   }
@@ -1257,7 +1263,7 @@
       el('h3', { text: 'TTT Hub · Companion' }),
       el('a', { class: 'act primary', href: companionUrl, target: '_blank', rel: 'noopener', text: 'Open Hub dashboard ↗' }),
       note(priceStatus()),
-      pdaAccess ? el('button', { class: 'act', type: 'button', text: 'Refresh shop prices', onclick: () => {
+      tornKey(priceKey()) ? el('button', { class: 'act', type: 'button', text: 'Refresh shop prices', onclick: () => {
         if (Date.now() < retryAt) { priceMessage = 'Please wait a minute between price checks.'; scheduleRender(); return; }
         priceMessage = ''; refreshPrices(true); scheduleRender();
       } }) : null,
@@ -1300,7 +1306,7 @@
     const rules = Object.keys(prefs.pricing || {}).length;
     nodes.push(el('h3', { text: 'Listing prices' }),
       note(rules ? `${rules} item${rules === 1 ? '' : 's'} with synced listing prices. Hub fills empty prices on Item Market and Bazaar add pages. Choose Use $… to replace a saved price. Review and submit the listing yourself.`
-        : 'No listing prices yet. Set them on the Hub dashboard; they sync here.'));
+        : 'No listing prices yet. Set them on the Dashboard; they arrive here through TTT Connect sync.'));
     return nodes;
   }
 
