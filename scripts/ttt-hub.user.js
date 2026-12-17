@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.11.0
+// @version      0.12.0
 // @description  TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -43,7 +43,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.11.0';
+  const VERSION = '0.12.0';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -158,11 +158,17 @@
   const itemId = id => /^[1-9]\d{0,15}$/.test(String(id)) && positive(Number(id));
   const timestamp = n => Number.isSafeInteger(n) && n >= 0 && n <= Date.now() + 60000;
   // Listing price rules (optional hub.pricing): item ID -> { market?, bazaar? }, each venue exactly
-  // { flat: dollars } or { mv: basis points of market value, 1..1000000 (105% = 10500) }. At most 200 items.
+  // { flat: dollars }, { mv: basis points of market value, 1..1000000 (105% = 10500) } or
+  // { avg: basis points of average cost, cost: the dollars the Dashboard last worked out from its Finance log }.
+  // At most 1,000 items, and at most 1,000 buy ceilings.
+  const MAX_ITEMS = 1000;
   const isPlain = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
   function pricingVenue(venue) {
     if (!isPlain(venue)) return null;
     const keys = Object.keys(venue);
+    if (keys.length === 2 && keys.includes('avg') && keys.includes('cost')) {
+      return Number.isInteger(venue.avg) && venue.avg >= 1 && venue.avg <= 1000000 && positive(venue.cost) ? { avg: venue.avg, cost: venue.cost } : null;
+    }
     if (keys.length !== 1) return null;
     if (keys[0] === 'flat' && positive(venue.flat)) return { flat: venue.flat };
     if (keys[0] === 'mv' && Number.isInteger(venue.mv) && venue.mv >= 1 && venue.mv <= 1000000) return { mv: venue.mv };
@@ -171,7 +177,7 @@
   function pricingRules(data) {
     if (!isPlain(data)) return null;
     const entries = Object.entries(data);
-    if (entries.length > 200) return null;
+    if (entries.length > MAX_ITEMS) return null;
     const rules = {};
     for (const [id, rule] of entries) {
       if (!/^[1-9]\d{0,9}$/.test(id) || !isPlain(rule)) return null;
@@ -190,7 +196,7 @@
     if (!timestamp(data?.updatedAt) || !['prayer', 'shops', 'npc'].every(k => typeof data[k] === 'boolean')
       || !data.targets || typeof data.targets !== 'object' || Array.isArray(data.targets)) return null;
     const entries = Object.entries(data.targets);
-    if (entries.length > 200 || entries.some(([id, price]) => !itemId(id) || !positive(price))) return null;
+    if (entries.length > MAX_ITEMS || entries.some(([id, price]) => !itemId(id) || !positive(price))) return null;
     const { updatedAt, prayer, shops, npc } = data;
     const result = { updatedAt, prayer, shops, npc, targets: Object.fromEntries(entries) };
     if (Object.hasOwn(data, 'pricing')) {
@@ -1027,7 +1033,7 @@
       }
       if (field === 'targets' || server.pricing || Object.keys(out).length || local.pricing) result[field] = out;
     }
-    if (Object.keys(result.targets).length > 200 || Object.keys(result.pricing || {}).length > 200) return server;
+    if (Object.keys(result.targets).length > MAX_ITEMS || Object.keys(result.pricing || {}).length > MAX_ITEMS) return server;
     result.updatedAt = Math.min(Math.max(server.updatedAt + 1, local.updatedAt, Date.now()), Date.now() + 60000);
     return preferences(result) || server;
   }
@@ -1285,8 +1291,8 @@
       const targets = readPrefs().targets;
       if (!itemId(key) || !positive(value) || !/^\$?(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(price.value.trim())) {
         error.textContent = 'Enter an item ID and a positive whole-dollar price.';
-      } else if (!targets[key] && Object.keys(targets).length >= 200) {
-        error.textContent = 'Remove a buy ceiling first. The limit is 200.';
+      } else if (!targets[key] && Object.keys(targets).length >= MAX_ITEMS) {
+        error.textContent = `Remove a buy ceiling first. The limit is ${MAX_ITEMS.toLocaleString('en-US')}.`;
       } else updatePrefs({ targets: { ...targets, [key]: value } });
     } }, id, price, el('button', { class: 'act', type: 'submit', text: 'Save' }));
     nodes.push(form, error);
@@ -1390,9 +1396,14 @@
     }
     return values.size === 1 ? [...values][0] : 0;
   }
-  // A venue rule to whole dollars: flat as is, or market value × basis points / 10000, nearest dollar, at least 1.
+  // A venue rule to whole dollars: flat as is, market value × basis points / 10000, or the saved average cost ×
+  // basis points / 10000; nearest dollar, at least 1.
   function rulePrice(rule, marketValue) {
     if (positive(rule?.flat)) return rule.flat;
+    if (Number.isInteger(rule?.avg) && positive(rule?.cost)) {
+      const amount = Math.max(1, Math.round(rule.cost * rule.avg / 10000));
+      return Number.isSafeInteger(amount) ? amount : 0;
+    }
     if (!Number.isInteger(rule?.mv) || !positive(marketValue)) return 0;
     const amount = Math.max(1, Math.round(marketValue * rule.mv / 10000));
     return Number.isSafeInteger(amount) ? amount : 0;
