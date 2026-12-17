@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.9.0
+// @version      0.9.1
 // @description  TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -45,7 +45,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.9.0';
+  const VERSION = '0.9.1';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -896,13 +896,13 @@
   // Account Manager to verify the player. The Hub never stores or logs the key; it is dropped as soon
   // as the request is sent. Just the "hub" preference is synced. Other keys on the server are sent
   // back unchanged, and TTT Connect's copy wins on linking and on a conflict. The device token lives
-  // only in this script's Tampermonkey storage (in memory on Torn PDA). It goes only to TTT Connect,
+  // in Tampermonkey storage or encrypted for Torn PDA when supported. It goes only to TTT Connect,
   // in an Authorization header through GM_xmlhttpRequest, never to the page, localStorage or a URL.
   const localConnect = BASE_URL === 'http://127.0.0.1:8765';
   const CONNECT_URL = localConnect ? 'http://127.0.0.1:3005' : 'https://ttt-connect-production.up.railway.app';
   const CONNECT_KEY = localConnect ? 'ttt.hub.connect.v1' : 'ttt.hub.connect.railway.v1';
   const connectAvailable = (localConnect || BASE_URL === PAGES_URL) && typeof GM_xmlhttpRequest === 'function';
-  const connectPersists = hasGM && !IS_PDA;
+  const connectPersists = hasGM && !IS_PDA && !pdaAccess;
   const PULL_EVERY = 5 * 60 * 1000;
   let connectMemory = null, connectBusy = false, connectMessage = '', pushTimer = 0, lastPull = 0;
   const blankConnect = () => ({ optIn: false, token: '', playerId: 0, lastPlayer: 0, revision: 0, synced: '', server: {} });
@@ -923,6 +923,60 @@
   function writeConnect(c) {
     if (connectPersists) save(CONNECT_KEY, c);
     else connectMemory = c;
+  }
+  // PDA may back GM storage with page storage. Seal just the revocable session
+  // with the injected key; never persist the API key or a plaintext bearer.
+  const pdaSlot = CONNECT_KEY + '.pda.v1';
+  const nativeStore = typeof PDA_storage !== 'undefined' ? PDA_storage : null;
+  const pdaRemember = pdaAccess && Boolean(globalThis.crypto?.subtle) && Boolean(nativeStore || hasGM);
+  let pdaSaved = false;
+  async function pdaSessionKey(salt) {
+    const utf8 = new TextEncoder();
+    const key = await crypto.subtle.importKey('raw', utf8.encode(pdaKey), 'HKDF', false, ['deriveKey']);
+    return crypto.subtle.deriveKey({name:'HKDF', hash:'SHA-256', salt, info:utf8.encode(pdaSlot + CONNECT_URL)},
+      key, {name:'AES-GCM', length:256}, false, ['encrypt','decrypt']);
+  }
+  async function savePdaSession(token, playerId) {
+    pdaSaved = false;
+    if (!pdaRemember) return;
+    try {
+      const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+      const bytes = new TextEncoder().encode(JSON.stringify({token,playerId}));
+      const sealed = await crypto.subtle.encrypt({name:'AES-GCM',iv}, await pdaSessionKey(salt), bytes);
+      const record = {salt:[...salt],iv:[...iv],data:[...new Uint8Array(sealed)]};
+      if (nativeStore) await nativeStore.set(pdaSlot,record);
+      else GM_setValue(pdaSlot,record);
+      const check = await readPdaRecord();
+      pdaSaved = check?.data?.join() === record.data.join();
+    } catch (_) { /* keep this tab connected if persistence is unavailable */ }
+  }
+  const readPdaRecord = () => nativeStore ? nativeStore.get(pdaSlot,null) : GM_getValue(pdaSlot,null);
+  async function forgetPdaSession() {
+    pdaSaved = false;
+    if (!pdaRemember) return;
+    try {
+      if (nativeStore) await nativeStore.delete(pdaSlot);
+      else GM_setValue(pdaSlot,null);
+    } catch (_) { connectMessage = 'Could not clear the saved session on this device. Revoke it in Account Manager.'; }
+  }
+  async function restorePdaSession() {
+    if (!pdaRemember) return;
+    let session;
+    try {
+      const record = await readPdaRecord();
+      if (!record) return;
+      if (record.salt?.length !== 16 || record.iv?.length !== 12 || !Array.isArray(record.data) || record.data.length > 256) throw Error();
+      const bytes = await crypto.subtle.decrypt({name:'AES-GCM',iv:new Uint8Array(record.iv)},
+        await pdaSessionKey(new Uint8Array(record.salt)), new Uint8Array(record.data));
+      session = JSON.parse(new TextDecoder().decode(bytes));
+      if (!positive(session.playerId) || !/^[A-Za-z0-9_-]{43}$/.test(session.token)) throw Error();
+    } catch (_) {
+      connectMessage = 'Could not restore this session with the current PDA key. Choose Sync preferences to reconnect.';
+      return;
+    }
+    pdaSaved = true;
+    writeConnect({...blankConnect(),optIn:true,token:session.token,playerId:session.playerId,lastPlayer:session.playerId});
+    await connectPull();
   }
   const linked = () => connectAvailable && readConnect().optIn && Boolean(readConnect().token);
   // A saved device token alone doesn't tell us whether this tab can still sync.
@@ -984,9 +1038,10 @@
 
   // Forget the session but remember which player this Hub last synced, to guard account changes.
   const unlinkedState = c => ({ ...blankConnect(), lastPlayer: c.playerId || c.lastPlayer });
-  function lostLink() {
+  async function lostLink() {
     writeConnect(unlinkedState(readConnect()));
     connectMessage = 'TTT Connect no longer accepts this device. Choose Sync preferences to link again.';
+    await forgetPdaSession();
   }
 
   async function connectPull(depth = 0) {
@@ -995,7 +1050,7 @@
     lastPull = Date.now();
     const response = await connectRequest('GET', '/v1/preferences', { token: c.token });
     if (readConnect().token !== c.token) return;
-    if (response.status === 401) { lostLink(); return; }
+    if (response.status === 401) { await lostLink(); return; }
     if (response.status !== 200 || !validDoc(response.data)) throw new Error(`TTT Connect sent an unexpected reply (HTTP ${response.status}).`);
     if (adoptServer(response.data)) confirmSync(c.token);
     else if (depth < 2) await connectPush(depth + 1);
@@ -1005,11 +1060,13 @@
   async function connectPush(depth = 0) {
     const c = readConnect();
     if (!c.optIn || !c.token) return;
+    // A new or restored session must read the remote revision before uploading.
+    if (!c.synced && depth === 0) return connectPull();
     const hub = readPrefs();
     const body = { revision: c.revision, preferences: { ...c.server, hub } };
     const response = await connectRequest('PUT', '/v1/preferences', { token: c.token, body });
     if (readConnect().token !== c.token) return;
-    if (response.status === 401) { lostLink(); return; }
+    if (response.status === 401) { await lostLink(); return; }
     if (response.status === 409) {
       connectMessage = 'Changed on another device. Using the TTT Connect copy.';
       if (depth < 2) await connectPull(depth + 1);
@@ -1049,6 +1106,7 @@
     writeConnect({ ...blankConnect(), optIn: true, token, playerId, lastPlayer: playerId });
     pendingLink = null;
     connectMessage = '';
+    await savePdaSession(token,playerId);
     await connectPull(); // TTT Connect's copy wins on linking; an empty account gets this device's settings
   }
 
@@ -1087,6 +1145,7 @@
     confirmedAt = 0;
     writeConnect(unlinkedState(c));
     connectMessage = message;
+    await forgetPdaSession();
     if (c.token) {
       try { await connectRequest('DELETE', '/v1/session', { token: c.token }); }
       catch (_) { connectMessage = message + ' TTT Connect was not reachable, so the session ends when it expires.'; }
@@ -1123,13 +1182,17 @@
       if (linked()) { lastPull = 0; scheduleRender(); }
     });
     window.addEventListener('online', () => { if (linked()) { connectWake(); scheduleRender(); } });
-    document.addEventListener('visibilitychange', connectWake);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && pdaAccess) lastPull = 0;
+      connectWake();
+    });
     setInterval(() => { if (Date.now() - lastPull >= PULL_EVERY) connectWake(); }, 60000);
-    connectWake();
+    if (pdaRemember) connectRun(restorePdaSession);
+    else connectWake();
   }
 
   function connectControls() {
-    if (!connectAvailable) return [];
+    if (!connectAvailable) return [el('p', { class:'small', text:'TTT Connect needs userscript network access. Update Torn PDA or check your script permissions.' })];
     const c = readConnect();
     const note = text => el('p', { class: 'small muted', text });
     const nodes = [el('h3', { text: localConnect ? 'TTT Connect (local)' : 'TTT Connect' })];
@@ -1145,7 +1208,7 @@
           'The key is never saved by the Hub or on the server, and nothing is sent until you choose it. Anyone with a valid key for your player can access these preferences.' }));
       const busy = connectBusy ? 'Verifying…' : 'Sync preferences';
       if (pdaAccess) {
-        nodes.push(note('Uses the API key set in Torn PDA.'),
+        nodes.push(note(pdaRemember ? 'Uses your PDA key once to link. Hub encrypts the device session with your PDA key so sync resumes when you reopen Torn. Stop syncing removes it.' : 'Uses your PDA key. This device can only sync until the page reloads.'),
           el('button', { class: 'act primary', type: 'button', text: busy, disabled: connectBusy, onclick: () => connectRun(() => connectSync(pdaKey)) }));
       } else {
         const key = el('input', { type: 'password', placeholder: 'Torn API key', 'aria-label': 'Torn API key', maxlength: 16, minlength: 16,
@@ -1166,7 +1229,7 @@
           onclick: () => connectRun(() => (JSON.stringify(readPrefs()) !== readConnect().synced ? connectPush() : connectPull())) }),
         el('button', { class: 'act', type: 'button', text: 'Stop syncing', disabled: connectBusy,
           onclick: () => connectRun(() => connectUnlink('Sync stopped. Your settings stay on this device.')) }));
-      if (!connectPersists) nodes.push(note('On Torn PDA sync lasts until this tab reloads.'));
+      if (!connectPersists) nodes.push(note(pdaSaved ? 'Saved on this device. Sync resumes when you reopen Torn with the same PDA key.' : 'Session only. Set a key in Torn PDA and allow storage to keep sync after a reload.'));
     }
     if (connectMessage) nodes.push(el('p', { class: 'small', role: 'status', text: connectMessage }));
     return nodes;
