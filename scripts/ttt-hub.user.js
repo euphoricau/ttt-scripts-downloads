@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.12.3
+// @version      0.12.4
 // @description  TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -43,7 +43,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.12.3';
+  const VERSION = '0.12.4';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -1513,6 +1513,36 @@
   const addToMarketButton = () => [...document.querySelectorAll('button, input[type="submit"], input[type="button"], a')]
     .find(node => normalText(node) === 'add to market' && node.getClientRects().length);
   let autoFillButton = null;
+  // Max quantity for a row: Torn's own "max" control next to Qty when there is one, else the "xN" count in the
+  // item's name (no count means one). Unique items (a checkbox instead of Qty) are ticked. Page-only changes.
+  function setValue(input, value) {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    if (setter) setter.call(input, String(value)); else input.value = String(value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+  function rowCount(row) {
+    const label = row.querySelector('[class*="name___"], [class*="title___"], [class*="itemName"], .name') || row;
+    const match = label.textContent.match(/\bx\s?([\d,]+)\b/i);
+    const count = match ? Number(match[1].replace(/,/g, '')) : 1;
+    return positive(count) ? count : 0;
+  }
+  function fillMaxQty(row) {
+    const qty = [...row.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"])')]
+      .find(input => quantityField(input) && !input.disabled && !input.readOnly);
+    if (!qty) {
+      const box = [...row.querySelectorAll('input[type="checkbox"]')].find(input => !input.disabled);
+      if (box && !box.checked) box.click();
+      return Boolean(box);
+    }
+    const count = rowCount(row);
+    const wrap = qty.parentElement?.closest('[class*="amount"], [class*="quantity"], [class*="qty"]') || qty.parentElement;
+    const price = rowPriceInput(row, 'market');
+    const max = wrap && !(price && wrap.contains(price)) && [...wrap.querySelectorAll('button, [role="button"]')].find(node => !node.disabled);
+    if (max && Number(qty.value.replace(/,/g, '')) !== count) max.click();
+    if (count && Number(qty.value.replace(/,/g, '')) !== count) setValue(qty, count);
+    return true;
+  }
   function autoFillAll(button) {
     const venue = listingVenue();
     if (!venue) return;
@@ -1520,30 +1550,56 @@
       button.lastChild.textContent = 'No price rules';
       button.title = 'Set listing prices in Dashboard > Finance > Pricing, then sync.';
     } else {
-      const results = priceRows(venue).map(row => applyPriceRule(rowPriceInput(row, venue), row, venue, null, true));
-      const filled = results.filter(r => r === 'filled' || r === 'kept').length;
+      let filled = 0;
+      for (const row of priceRows(venue)) {
+        const result = applyPriceRule(rowPriceInput(row, venue), row, venue, null, true);
+        if (result !== 'filled' && result !== 'kept') continue;
+        filled += 1;
+        fillMaxQty(row);
+      }
       button.lastChild.textContent = filled ? `Filled ${filled}` : 'Nothing to fill';
     }
     clearTimeout(button._reset);
     button._reset = setTimeout(() => { button.lastChild.textContent = 'AutoFill'; }, 2500);
   }
+  // The box Torn's "Add to market" sits in: the widest ancestor before the item list begins.
+  function autoFillBox(anchor) {
+    const list = document.querySelector(MARKET_ROWS);
+    let box = anchor.parentElement;
+    for (let i = 0; i < 6 && box?.parentElement && box.parentElement !== document.body; i += 1) {
+      if (list && box.parentElement.contains(list)) break;
+      if (box.getBoundingClientRect().width >= anchor.closest('[class*="itemMarket"], main, #mainContainer, body').getBoundingClientRect().width * 0.9) break;
+      box = box.parentElement;
+    }
+    return box;
+  }
+  function positionAutoFill(anchor, box) {
+    const a = anchor.getBoundingClientRect(), b = box.getBoundingClientRect();
+    if (!a.height || !b.width) return;
+    autoFillButton.style.top = `${Math.max(4, Math.round(a.top - b.top + (a.height - 34) / 2))}px`;
+  }
   function placeAutoFill(venue) {
     if (venue !== 'market') { autoFillButton?.remove(); return; }
     const anchor = addToMarketButton();
-    if (!anchor || (autoFillButton?.isConnected && autoFillButton.parentElement === anchor.parentElement)) return;
+    if (!anchor) return;
+    const box = autoFillBox(anchor);
+    if (autoFillButton?.isConnected && autoFillButton.parentElement === box) { positionAutoFill(anchor, box); return; }
     autoFillButton?.remove();
-    const button = el('button', { type: 'button', title: 'Fill every listing price from your TTT pricing rules' });
+    const button = el('button', { type: 'button', title: 'Fill every listing price and maximum quantity from your TTT pricing rules' });
     button.dataset.tttAutofill = '1';
     button.innerHTML = TTT_MARK;
     button.append(el('span', { text: 'AutoFill' }));
-    button.style.cssText = 'float:right;display:inline-flex;align-items:center;gap:7px;height:34px;margin:0 6px 0 10px;padding:0 12px;'
+    button.style.cssText = 'position:absolute;right:12px;z-index:2;display:inline-flex;align-items:center;gap:7px;height:34px;padding:0 12px;'
       + 'background:#101118;color:#dbc2f7;border:1px solid #941cf1;border-radius:6px;font:700 13px Arial,sans-serif;'
       + 'letter-spacing:.04em;text-transform:uppercase;cursor:pointer;box-shadow:0 0 0 1px #000';
     button.querySelector('svg').style.cssText = 'width:30px;height:auto;display:block';
     button.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); autoFillAll(button); });
-    anchor.parentElement.prepend(button);
+    if (getComputedStyle(box).position === 'static') box.style.position = 'relative';
+    box.append(button);
     autoFillButton = button;
+    positionAutoFill(anchor, box);
   }
+  addEventListener('resize', () => { const anchor = autoFillButton?.isConnected && addToMarketButton(); if (anchor) positionAutoFill(anchor, autoFillButton.parentElement); });
 
   function fillListingPrices() {
     priceTimer = 0;
