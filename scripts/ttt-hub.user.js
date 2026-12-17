@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.12.4
+// @version      0.12.5
 // @description  TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -43,7 +43,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.12.4';
+  const VERSION = '0.12.5';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -1522,26 +1522,37 @@
     input.dispatchEvent(new Event('change', { bubbles: true }));
   }
   function rowCount(row) {
-    const label = row.querySelector('[class*="name___"], [class*="title___"], [class*="itemName"], .name') || row;
-    const match = label.textContent.match(/\bx\s?([\d,]+)\b/i);
+    const label = row.querySelector('[class*="name___"], [class*="title___"], [class*="itemName"], .name');
+    const match = (label?.textContent.match(/\bx\s?([\d,]+)\b/i)) || row.textContent.match(/\bx\s?([\d,]+)\b/i);
     const count = match ? Number(match[1].replace(/,/g, '')) : 1;
     return positive(count) ? count : 0;
   }
+  // Torn's Qty is the same money-style input as Price: a group with an arrow "max" symbol on the left, a visible
+  // text field and a hidden field that holds the value. The arrow fills the whole stack.
+  const MONEY_GROUP = '.input-money-group, [class*="inputMoney"], [class*="moneyGroup"]';
   function fillMaxQty(row) {
-    const qty = [...row.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"])')]
-      .find(input => quantityField(input) && !input.disabled && !input.readOnly);
+    const price = rowPriceInput(row, 'market');
+    const priceGroup = price?.closest(MONEY_GROUP) || price?.parentElement;
+    const fields = [...row.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])')]
+      .filter(input => input !== price && !input.disabled && !input.readOnly && !(priceGroup && priceGroup.contains(input)));
+    const qty = fields.find(quantityField) || (fields.length === 1 ? fields[0] : null);
     if (!qty) {
-      const box = [...row.querySelectorAll('input[type="checkbox"]')].find(input => !input.disabled);
+      const box = [...row.querySelectorAll('input[type="checkbox"]')]
+        .find(input => !input.disabled && !input.closest('.input-money-symbol, [class*="symbol"]'));
       if (box && !box.checked) box.click();
       return Boolean(box);
     }
     const count = rowCount(row);
-    const wrap = qty.parentElement?.closest('[class*="amount"], [class*="quantity"], [class*="qty"]') || qty.parentElement;
-    const price = rowPriceInput(row, 'market');
-    const max = wrap && !(price && wrap.contains(price)) && [...wrap.querySelectorAll('button, [role="button"]')].find(node => !node.disabled);
-    if (max && Number(qty.value.replace(/,/g, '')) !== count) max.click();
-    if (count && Number(qty.value.replace(/,/g, '')) !== count) setValue(qty, count);
-    return true;
+    const read = () => Number(qty.value.replace(/[^\d]/g, ''));
+    const group = qty.closest(MONEY_GROUP) || qty.parentElement?.closest('[class*="amount"], [class*="quantity"], [class*="qty"]') || qty.parentElement;
+    const max = group && !(priceGroup && group.contains(priceGroup))
+      && [...group.querySelectorAll('.input-money-symbol, [class*="symbol"], button, [role="button"]')].find(node => !node.disabled && node !== qty);
+    if (max && read() !== count) (max.querySelector('input[type="checkbox"]') || max).click();
+    if (count && read() !== count) {
+      if (group) for (const hidden of group.querySelectorAll('input[type="hidden"]')) setValue(hidden, count);
+      setValue(qty, count);
+    }
+    return !count || read() === count;
   }
   function autoFillAll(button) {
     const venue = listingVenue();
@@ -1551,12 +1562,15 @@
       button.title = 'Set listing prices in Dashboard > Finance > Pricing, then sync.';
     } else {
       let filled = 0;
+      const missed = [];
       for (const row of priceRows(venue)) {
         const result = applyPriceRule(rowPriceInput(row, venue), row, venue, null, true);
         if (result !== 'filled' && result !== 'kept') continue;
         filled += 1;
-        fillMaxQty(row);
+        if (!fillMaxQty(row)) missed.push(row);
       }
+      // Torn changes this page without notice: leave the markup in the console so a miss can be reported.
+      if (missed.length) console.warn('[TTT Hub] AutoFill could not set Qty on', missed.length, 'row(s). First row:', missed[0].outerHTML.slice(0, 4000));
       button.lastChild.textContent = filled ? `Filled ${filled}` : 'Nothing to fill';
     }
     clearTimeout(button._reset);
