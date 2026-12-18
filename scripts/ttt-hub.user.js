@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.12.8
+// @version      0.13.0
 // @description  TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -43,7 +43,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.12.8';
+  const VERSION = '0.13.0';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -117,6 +117,8 @@
       desktopAlerts: saved.desktopAlerts === true,
       ownButtons: saved.ownButtons && typeof saved.ownButtons === 'object' ? { ...saved.ownButtons } : {},
       theme: Object.hasOwn(THEMES, saved.theme) ? saved.theme : DEFAULT_THEME,
+      // Device-local, never synced: resume a previously linked TTT Connect session and tracking on page open.
+      autoConnect: saved.autoConnect !== false,
     };
   }
   let settings = loadSettings();
@@ -192,24 +194,135 @@
     }
     return rules;
   }
+  // ---- Per-item stamps (hub.stamps), shared with the Dashboard and TTT Connect ----
+  // { prayer, shops, npc, targets: {id: t}, pricing: {id: t}, removed?: {targets?: {id: t}, pricing?: {id: t}} } in epoch ms.
+  // Copies merge item by item and the newer time wins. A missing item never means "delete": only a newer tombstone in
+  // `removed` does. So a lost or unreadable copy on this device can't wipe the settings saved in TTT Connect.
+  const TOGGLES = ['prayer', 'shops', 'npc'];
+  const LISTS = ['targets', 'pricing'];
+  const TOMBSTONE_MS = 90 * 86400000;
+  const MAX_TOMBSTONES = 2000;
+  const timeOk = n => Number.isSafeInteger(n) && n >= 0;
+  const byId = (a, b) => Number(a) - Number(b) || (a < b ? -1 : a > b ? 1 : 0);
+  const sorted = map => Object.fromEntries(Object.keys(map).sort(byId).map(k => [k, map[k]]));
+  const stableJson = v => Array.isArray(v) ? `[${v.map(stableJson).join(',')}]`
+    : isPlain(v) ? `{${Object.keys(v).sort().map(k => JSON.stringify(k) + ':' + stableJson(v[k])).join(',')}}` : JSON.stringify(v);
+  // Clean stamps for a clean copy s: every live setting gets a time (updatedAt when it has none). A tombstone counts only
+  // if it is newer than the copy's own item, which it then removes. Bad stamps are dropped, never fatal.
+  function cleanStamps(raw, s) {
+    const out = {};
+    for (const k of TOGGLES) out[k] = timeOk(raw[k]) ? raw[k] : s.updatedAt;
+    const removed = {};
+    for (const list of LISTS) {
+      const given = isPlain(raw[list]) ? raw[list] : {}, items = s[list] || {};
+      out[list] = {};
+      for (const id of Object.keys(items)) out[list][id] = timeOk(given[id]) ? given[id] : s.updatedAt;
+      const gone = isPlain(raw.removed) && isPlain(raw.removed[list]) ? raw.removed[list] : {};
+      const tombs = Object.entries(gone).filter(([id, t]) => /^[1-9]\d{0,15}$/.test(id) && timeOk(t) && !(id in items && t <= out[list][id]))
+        .sort((x, y) => y[1] - x[1] || byId(x[0], y[0])).slice(0, MAX_TOMBSTONES);
+      for (const [id, t] of tombs) {
+        if (id in items) { delete items[id]; delete out[list][id]; }
+        (removed[list] = removed[list] || {})[id] = t;
+      }
+      out[list] = sorted(out[list]);
+      if (removed[list]) removed[list] = sorted(removed[list]);
+    }
+    if (Object.keys(removed).length) out.removed = removed;
+    return out;
+  }
+  // Stamps for a copy saved before stamps existed: everything changed at its updatedAt.
+  function fullStamps(s) {
+    const out = {};
+    for (const k of TOGGLES) out[k] = s.updatedAt;
+    for (const list of LISTS) out[list] = Object.fromEntries(Object.keys(s[list] || {}).map(id => [id, s.updatedAt]));
+    return out;
+  }
+  // A clean copy in one fixed key order (so JSON.stringify compares copies), or null if targets or pricing are invalid.
+  // updatedAt may be ahead of this device's clock: TTT Connect sets it by its own clock.
   function preferences(data) {
-    if (!timestamp(data?.updatedAt) || !['prayer', 'shops', 'npc'].every(k => typeof data[k] === 'boolean')
+    if (!timeOk(data?.updatedAt) || !TOGGLES.every(k => typeof data[k] === 'boolean')
       || !data.targets || typeof data.targets !== 'object' || Array.isArray(data.targets)) return null;
     const entries = Object.entries(data.targets);
     if (entries.length > MAX_ITEMS || entries.some(([id, price]) => !itemId(id) || !positive(price))) return null;
     const { updatedAt, prayer, shops, npc } = data;
-    const result = { updatedAt, prayer, shops, npc, targets: Object.fromEntries(entries) };
+    const result = { updatedAt, prayer, shops, npc, targets: sorted(Object.fromEntries(entries.map(([id, p]) => [String(Number(id)), p]))) };
     if (Object.hasOwn(data, 'pricing')) {
       const pricing = pricingRules(data.pricing);
       if (!pricing) return null;
-      result.pricing = pricing;
+      result.pricing = sorted(pricing);
     }
+    if (isPlain(data.stamps)) result.stamps = cleanStamps(data.stamps, result);
     return result;
   }
-  // A copy without pricing (an older server copy) keeps the rules already here. An empty object clears them.
-  const keepPricing = (next, current) => (next && !Object.hasOwn(next, 'pricing') && current?.pricing ? { ...next, pricing: current.pricing } : next);
   const readPrefs = () => preferences(load(PREF, null)) ||
     { updatedAt: 0, prayer: false, shops: false, npc: true, targets: {} };
+  // Merge two copies setting by setting and item by item, as TTT Connect and the Dashboard do. `remote` is the saved
+  // copy and wins ties. A copy without stamps counts as changed at its updatedAt, but only where its value differs,
+  // and its missing items and removals say nothing. Tombstones older than 90 days are dropped.
+  function mergeHub(local, remote, now = Date.now()) {
+    const a = preferences(local) || readPrefsDefault(), b = preferences(remote) || readPrefsDefault();
+    const aOld = !a.stamps, bOld = !b.stamps, oneOld = aOld !== bOld;
+    const sa = a.stamps || fullStamps(a), sb = b.stamps || fullStamps(b);
+    const pick = (x, y, same) => !x ? y : !y ? x : same && oneOld ? (aOld ? y : x) : x.t > y.t ? x : y;
+    const out = { updatedAt: Math.max(a.updatedAt, b.updatedAt) };
+    const stamps = {};
+    for (const k of TOGGLES) {
+      const w = pick({ v: a[k], t: sa[k] }, { v: b[k], t: sb[k] }, a[k] === b[k]);
+      out[k] = w.v; stamps[k] = w.t; out.updatedAt = Math.max(out.updatedAt, w.t);
+    }
+    const removed = {};
+    for (const list of LISTS) {
+      const read = (c, st, old) => {
+        const m = new Map(Object.entries(c[list] || {}).map(([id, v]) => [id, { v, t: st[list][id] }]));
+        if (!old) for (const [id, t] of Object.entries(st.removed?.[list] || {})) if (!m.has(id) || t > m.get(id).t) m.set(id, { gone: true, t });
+        return m;
+      };
+      const ma = read(a, sa, aOld), mb = read(b, sb, bOld);
+      const live = [], tombs = [];
+      for (const id of new Set([...mb.keys(), ...ma.keys()])) {
+        const x = ma.get(id), y = mb.get(id);
+        const w = pick(x, y, Boolean(x && y && !x.gone && !y.gone && stableJson(x.v) === stableJson(y.v)));
+        (w.gone ? tombs : live).push([id, w]);
+      }
+      live.sort((x, y) => y[1].t - x[1].t); // over the limit, the newest items stay
+      const values = {};
+      stamps[list] = {};
+      for (const [id, w] of live.slice(0, MAX_ITEMS)) { values[id] = w.v; stamps[list][id] = w.t; out.updatedAt = Math.max(out.updatedAt, w.t); }
+      if (list === 'targets' || a.pricing || b.pricing || live.length) out[list] = values;
+      const kept = tombs.filter(([, w]) => w.t >= now - TOMBSTONE_MS).sort((x, y) => y[1].t - x[1].t).slice(0, MAX_TOMBSTONES);
+      if (kept.length) {
+        removed[list] = Object.fromEntries(kept.map(([id, w]) => [id, w.t]));
+        for (const [, w] of kept) out.updatedAt = Math.max(out.updatedAt, w.t);
+      }
+    }
+    if (Object.keys(removed).length) stamps.removed = removed;
+    out.stamps = stamps;
+    return preferences(out);
+  }
+  function readPrefsDefault() { return { updatedAt: 0, prayer: false, shops: false, npc: true, targets: {} }; }
+  // Stamp an edit made on this device: changed settings and items get time t, removed items get a tombstone.
+  function stampEdit(current, next, t) {
+    const st = JSON.parse(JSON.stringify(current.stamps || fullStamps(current)));
+    for (const k of TOGGLES) if (next[k] !== current[k]) st[k] = t;
+    for (const list of LISTS) {
+      const before = current[list] || {}, after = next[list] || {};
+      st[list] = st[list] || {};
+      for (const [id, v] of Object.entries(after)) {
+        if (id in before && stableJson(before[id]) === stableJson(v)) continue;
+        st[list][id] = t;
+        if (st.removed?.[list]) delete st.removed[list][id];
+      }
+      for (const id of Object.keys(before)) {
+        if (id in after) continue;
+        delete st[list][id];
+        st.removed = st.removed || {};
+        (st.removed[list] = st.removed[list] || {})[id] = t;
+      }
+      if (st.removed?.[list] && !Object.keys(st.removed[list]).length) delete st.removed[list];
+    }
+    if (st.removed && !Object.keys(st.removed).length) delete st.removed;
+    return st;
+  }
 
   if (!['https://www.torn.com', 'https://torn.com'].includes(location.origin)) return;
   let prefs = readPrefs();
@@ -275,6 +388,8 @@
   const priceKey = () => (pdaAccess ? pdaKey : trackingOn() ? trackingKey() : '');
   async function refreshPrices(force = false) {
     const key = priceKey();
+    // Auto Connect off: no Torn request until the player starts tracking or asks for prices on this page.
+    if (!force && !trackingActive) return;
     if (!tornKey(key) || loadingPrices || Date.now() < retryAt) return;
     if (!force && catalogueData.items?.[0]?.exportSell !== undefined && hasPayouts() &&
         (!prefs.pricing || catalogueData.items.some(i=>i.marketValue)) && Date.now() - catalogueData.updatedAt < 86400000) return;
@@ -309,7 +424,10 @@
 
   function updatePrefs(changes) {
     const current = readPrefs();
-    prefs = { ...current, ...changes, updatedAt: Math.max(current.updatedAt + 1, Date.now()) };
+    const t = Math.max(current.updatedAt + 1, Date.now());
+    const next = { ...current, ...changes, updatedAt: t };
+    next.stamps = stampEdit(current, next, t);
+    prefs = preferences(next) || current;
     save(PREF, prefs);
     scheduleScan();
     scheduleRender();
@@ -391,6 +509,7 @@
     saveTracking({ ...blankTracking(), cap: tracking.cap, types: tracking.types });
     trackMessage = '';
     trackLastRun = 0;
+    trackingActive = true;
     return refreshTracking(true);
   }
 
@@ -629,6 +748,7 @@
       activeTrackKey = '';
       trackBusy = false;
       scheduleRender();
+      if (relinkPlayer() && connectActive && !linked()) autoRelink();
       if (usedKey !== trackingKey() && trackingOn()) return refreshTracking(true);
     }
   }
@@ -682,7 +802,7 @@
     return [el('div', { class: 'track' },
       el('div', { class: 'track-head' }, el('span', { class: 'name', text: 'Progress' }),
         el('span', { class: 'meta', text: trackBusy ? 'Loading…' : when }),
-        trackingOn() ? el('button', { class: 'act', type: 'button', text: 'Refresh', disabled: trackBusy, onclick: () => refreshTracking(true) }) : null),
+        trackingOn() ? el('button', { class: 'act', type: 'button', text: 'Refresh', disabled: trackBusy, onclick: () => trackingResume(true) }) : null),
       el('div', { class: 'stats' }, ...cells),
       notes ? el('p', { class: 'small muted', text: notes }) : null,
       trackMessage ? el('p', { class: 'small', role: 'status', text: trackMessage }) : null)];
@@ -709,7 +829,7 @@
         saveTracking({ ...blankTracking(), cap: tracking.cap, types: tracking.types, usePda: value });
         trackMessage = '';
         trackLastRun = 0;
-        if (value) refreshTracking(true); else scheduleRender();
+        if (value) trackingResume(true); else scheduleRender();
       }));
     }
     if (!(pdaAccess && tracking.usePda)) {
@@ -964,12 +1084,12 @@
       // Prayer thresholds pass by the clock, not by midnight: redraw on a change and re-read the log once.
       const state = prayerStatus().state;
       if (state !== prayerState) { prayerState = state; scheduleRender(); }
-      if (prefs.prayer && !document.hidden && trackingOn() && prayerRecheck()) refreshTracking();
+      if (prefs.prayer && !document.hidden && trackingActive && trackingOn() && prayerRecheck()) refreshTracking();
       if (prefs.prayer && !document.hidden && linked() && prayerRecheck(Date.now(), prayerTriedAt)) prayerSync();
       if (today !== dayKey()) {
         today = dayKey();
         scheduleRender();
-        if (panelTab === 'notices' && !document.hidden) refreshTracking();
+        if (panelTab === 'notices' && !document.hidden && trackingActive) refreshTracking();
       }
     }, 3000);
   }
@@ -994,6 +1114,26 @@
   const connectPersists = hasGM && !IS_PDA && !pdaAccess;
   const PULL_EVERY = 5 * 60 * 1000;
   let connectMemory = null, connectBusy = false, connectMessage = '', pushTimer = 0, lastPull = 0;
+  // Auto Connect: whether this page may talk to TTT Connect on its own. On at start when the device setting is on,
+  // or once the player chooses Connect, Sync now or links. Turning the setting off takes effect on the next open.
+  let connectActive = false, trackingActive = false;
+  // A session that expired (not one the player stopped) may be re-linked once, for the same player only.
+  // Stores just that player's ID: never a key or a token.
+  const RELINK_KEY = CONNECT_KEY + '.relink.v1';
+  const relinkPlayer = () => { const v = load(RELINK_KEY, null); return positive(v?.playerId) ? v.playerId : 0; };
+  let relinkTried = false;
+  // One-way fingerprint of the key the player last submitted to TTT Connect themselves (Load preferences or
+  // Use key & sync): SHA-256 over a fixed label, the Connect URL and the key. Only a key with this exact print may
+  // re-link an expired session; a key used only for tracking never qualifies, even for the same player.
+  const PRINT_KEY = CONNECT_KEY + '.keyprint.v1';
+  async function keyPrint(key) {
+    if (!tornKey(key) || !globalThis.crypto?.subtle) return '';
+    try {
+      const bytes = new TextEncoder().encode('ttt-hub-connect-key\n' + CONNECT_URL + '\n' + key);
+      return [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map(b => b.toString(16).padStart(2, '0')).join('');
+    } catch (_) { return ''; }
+  }
+  const savedPrint = () => { const v = load(PRINT_KEY, null); return positive(v?.playerId) && /^[0-9a-f]{64}$/.test(v?.print) ? v : null; };
   const blankConnect = () => ({ optIn: false, token: '', playerId: 0, lastPlayer: 0, revision: 0, synced: '', server: {} });
   let pendingLink = null; // { token, playerId } waiting for the player to confirm an account change (memory only)
   const plainObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -1147,55 +1287,67 @@
     });
   }
 
-  // Edits made here since the last sync (base -> local) are laid over the server copy, field by field and
-  // item by item. Where the server changed the same field too, the server copy wins.
-  function mergePrefs(base, local, server) {
-    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-    const result = { ...server, targets: { ...server.targets } };
-    for (const k of ['prayer', 'shops', 'npc']) if (local[k] !== base[k] && server[k] === base[k]) result[k] = local[k];
-    for (const field of ['targets', 'pricing']) {
-      const b = base[field] || {}, l = local[field] || {}, sv = server[field] || {};
-      const out = { ...sv };
-      for (const id of new Set([...Object.keys(b), ...Object.keys(l)])) {
-        if (same(l[id], b[id]) || !same(sv[id], b[id])) continue;
-        if (l[id] === undefined) delete out[id]; else out[id] = l[id];
-      }
-      if (field === 'targets' || server.pricing || Object.keys(out).length || local.pricing) result[field] = out;
-    }
-    if (Object.keys(result.targets).length > MAX_ITEMS || Object.keys(result.pricing || {}).length > MAX_ITEMS) return server;
-    result.updatedAt = Math.min(Math.max(server.updatedAt + 1, local.updatedAt, Date.now()), Date.now() + 60000);
-    return preferences(result) || server;
+  function usePrefs(next) {
+    save(PREF, next);
+    prefs = next;
+    scheduleScan();
+    schedulePriceFill();
+    scheduleRender();
   }
-  // TTT Connect's copy wins, with this device's unsynced edits kept on top where they don't clash.
-  // Returns false when the server has no usable Hub settings yet.
-  function adoptServer(doc) {
+  // A copy without stamps (saved by an older Hub, or from an older server) gets them from the last synced copy:
+  // what matches it keeps that copy's times, and what differs counts as changed at the copy's updatedAt. Items it
+  // lacks are kept from the synced copy, never removed: an older Hub that lost its settings and then saved one
+  // switch holds empty lists with a fresh time, and must not wipe anything.
+  function withBase(copy, base) {
+    if (!copy || copy.stamps || !base || !copy.updatedAt) return copy;
+    const to = { ...copy };
+    for (const list of LISTS) if (base[list]) to[list] = { ...base[list], ...(copy[list] || {}) };
+    return preferences({ ...copy, ...to, stamps: stampEdit(base, to, copy.updatedAt) }) || copy;
+  }
+  const valuesOf = ({ stamps, updatedAt, ...rest }) => stableJson(rest);
+  // TTT Connect's copy merged with this device's, item by item (see mergeHub). Anything newer here stays and is
+  // pushed afterwards; a blank or unreadable copy here removes nothing. `sent` is the copy this device just PUT:
+  // when nothing changed here meanwhile, the server's reply is taken as it is, so its clock-capped times replace
+  // ours and a device whose clock runs ahead can't keep pushing. Returns false when the server has no Hub settings yet.
+  function adoptServer(doc, sent = '') {
     const c = readConnect();
     const local = readPrefs();
-    const hub = keepPricing(preferences(doc.preferences.hub), local);
+    const hub = preferences(doc.preferences.hub);
     let base = null;
     try { base = c.synced ? preferences(JSON.parse(c.synced)) : null; } catch (_) { base = null; }
-    const pending = base && JSON.stringify(local) !== c.synced;
+    const next = !hub ? null : sent && JSON.stringify(local) === sent ? hub
+      : mergeHub(withBase(local, base), withBase(hub, base)) || hub;
     c.revision = doc.revision;
     c.server = doc.preferences;
-    if (hub) c.synced = JSON.stringify(hub);
+    // An older server's copy has no stamps: when the merge only adds them, there is nothing new to send.
+    if (hub) c.synced = JSON.stringify(!hub.stamps && valuesOf(next) === valuesOf(hub) ? next : hub);
     writeConnect(c); // before saving PREF, so other tabs see it as already synced
-    const next = hub && pending ? mergePrefs(base, local, hub) : hub;
-    if (next && JSON.stringify(local) !== JSON.stringify(next)) {
-      save(PREF, next);
-      prefs = next;
-      scheduleScan();
-      schedulePriceFill();
-      scheduleRender();
-    }
+    if (next && JSON.stringify(local) !== JSON.stringify(next)) usePrefs(next);
     return Boolean(hub);
   }
 
   // Forget the session but remember which player this Hub last synced, to guard account changes.
   const unlinkedState = c => ({ ...blankConnect(), lastPlayer: c.playerId || c.lastPlayer });
   async function lostLink() {
-    writeConnect(unlinkedState(readConnect()));
+    const c = readConnect();
+    writeConnect(unlinkedState(c));
+    if (c.playerId) save(RELINK_KEY, { playerId: c.playerId });
     connectMessage = 'TTT Connect no longer accepts this device. Choose Load preferences to link again.';
     await forgetPdaSession();
+  }
+  // Expired session, Auto Connect on: link again only with exactly the key the player submitted to TTT Connect
+  // for that player before (fingerprint match). Any other key, tracking keys included, waits for a manual link.
+  async function autoRelink() {
+    const player = relinkPlayer(), print = savedPrint();
+    if (!player || relinkTried || !connectActive || !settings.autoConnect || linked() || pendingLink || connectBusy) return false;
+    if (!print || print.playerId !== player || readConnect().lastPlayer !== player) return false;
+    const candidates = [...new Set([pdaAccess ? pdaKey : '', trackingKey()].filter(tornKey))];
+    let match = '';
+    for (const key of candidates) if (await keyPrint(key) === print.print) { match = key; break; }
+    if (!match || relinkTried || linked()) return false;
+    relinkTried = true;
+    await connectRun(() => connectSync(match));
+    return linked();
   }
 
   async function connectPull(depth = 0) {
@@ -1230,11 +1382,12 @@
       return;
     }
     if (response.status !== 200 || !validDoc(response.data)) throw new Error(`TTT Connect sent an unexpected reply (HTTP ${response.status}).`);
-    const next = readConnect();
-    next.revision = response.data.revision;
-    next.server = response.data.preferences;
-    next.synced = JSON.stringify(hub);
-    writeConnect(next);
+    // The server merged our copy with its own; take its reply (an older server echoes what we sent).
+    if (!adoptServer(response.data, JSON.stringify(hub))) {
+      const next = readConnect();
+      next.synced = JSON.stringify(hub);
+      writeConnect(next);
+    }
     confirmSync(c.token);
     connectMessage = '';
   }
@@ -1281,11 +1434,11 @@
     const entry = prayerEntry(player);
     savePrayerEntry(player, { ...entry, pending: entry.pending ? laterPrayer(entry.pending, value) : value });
     prayerRetryAt = 0;
-    prayerSync({ pull: false });
+    prayerSync({ pull: false }); // waits in the queue while this page isn't connected
   }
   // Send any queued read, else (pull) read Connect's copy. Never throws; a failure keeps the queue for later.
   async function prayerSync({ pull = true } = {}) {
-    if (!linked() || prayerBusy || Date.now() < prayerRetryAt) return;
+    if (!linked() || !connectActive || prayerBusy || Date.now() < prayerRetryAt) return;
     const c = readConnect(), token = c.token, player = c.playerId;
     const sent = prayerEntry(player).pending;
     if (!sent && !pull) return;
@@ -1340,6 +1493,8 @@
       scheduleRender();
       // Edits made while a request ran are saved next, without waiting for a manual Sync now.
       if (connectQueued) { connectQueued = false; if (pendingEdits()) connectChanged(); }
+      // The session just expired: try the one safe re-link, now that this request is done.
+      if (relinkPlayer() && connectActive && !linked() && !relinkTried) autoRelink();
     }
   }
   const pendingEdits = () => linked() && JSON.stringify(readPrefs()) !== readConnect().synced;
@@ -1348,8 +1503,11 @@
   // Only short error codes from TTT Connect are shown; nothing else from the reply reaches the page.
   const safeCode = data => (typeof data?.error === 'string' && /^[a-z_]{1,48}$/.test(data.error) ? ` (${data.error})` : '');
 
-  async function finishLink(token, playerId) {
+  async function finishLink(token, playerId, print = '') {
     writeConnect({ ...blankConnect(), optIn: true, token, playerId, lastPlayer: playerId });
+    save(RELINK_KEY, null);
+    save(PRINT_KEY, print ? { playerId, print } : null);
+    connectActive = true;
     pendingLink = null;
     connectMessage = '';
     await savePdaSession(token,playerId);
@@ -1362,8 +1520,9 @@
   async function connectSync(apiKey) {
     if (!connectAvailable) return;
     if (!TORN_KEY.test(apiKey)) { connectMessage = 'A Torn API key is 16 letters and digits.'; return; }
-    let response;
+    let response, print = '';
     try {
+      print = await keyPrint(apiKey);
       response = await connectRequest('POST', '/v1/sync', { body: { apiKey, device: 'Hub' } });
     } finally {
       apiKey = '';
@@ -1378,11 +1537,11 @@
     if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token) || !positive(playerId)) throw new Error('TTT Connect sent an unexpected reply. Nothing was synced.');
     const last = readConnect().lastPlayer;
     if (last && last !== playerId) {
-      pendingLink = { token, playerId }; // held in memory until the player confirms or cancels
+      pendingLink = { token, playerId, print }; // held in memory until the player confirms or cancels
       connectMessage = '';
       return;
     }
-    await finishLink(token, playerId);
+    await finishLink(token, playerId, print);
   }
 
   async function cancelLink() {
@@ -1397,6 +1556,8 @@
     confirmedToken = '';
     confirmedAt = 0;
     writeConnect(unlinkedState(c));
+    save(RELINK_KEY, null); // the player chose to stop: never re-link by itself
+    save(PRINT_KEY, null);
     // Stopping sync drops any prayer check still waiting to be sent for this player.
     if (c.playerId && prayerEntry(c.playerId).pending) savePrayerEntry(c.playerId, { ...prayerEntry(c.playerId), pending: null });
     connectMessage = message;
@@ -1409,7 +1570,7 @@
 
   // Local Hub settings changed. A hidden tab leaves changes made elsewhere to the tab you look at.
   function connectChanged(fromElsewhere = false) {
-    if (!linked() || (fromElsewhere && document.hidden)) return;
+    if (!linked() || !connectActive || (fromElsewhere && document.hidden)) return;
     if (JSON.stringify(readPrefs()) === readConnect().synced) return;
     clearTimeout(pushTimer);
     pushTimer = setTimeout(() => connectRun(connectPush), 1500);
@@ -1417,7 +1578,7 @@
 
   // Reopening, reconnecting or starting reads the server copy first, then uploads any edits kept here.
   function connectWake() {
-    if (!linked() || document.hidden) return;
+    if (!linked() || !connectActive || document.hidden) return;
     if (pendingEdits() || Date.now() - lastPull > 60000) return connectRun(connectPull);
   }
 
@@ -1446,8 +1607,21 @@
       if (pendingEdits() || Date.now() - lastPull >= PULL_EVERY) connectWake();
       else if (pendingPrayer() && !document.hidden) prayerSync({ pull: false });
     }, 60000);
-    if (pdaRemember) connectRun(restorePdaSession);
-    else connectWake();
+    if (settings.autoConnect) connectResume();
+  }
+  // Page open with Auto Connect on, or the player chose Connect: resume the saved session (PDA: decrypt it with
+  // the current PDA key), else read the server copy. Never links an account that wasn't linked before.
+  async function connectResume() {
+    if (!connectAvailable) return;
+    connectActive = true;
+    if (pdaRemember && !readConnect().token) await connectRun(restorePdaSession);
+    else if (linked()) { lastPull = 0; await connectRun(connectPull); }
+    if (!linked()) await autoRelink();
+  }
+  // Tracking on page open (Auto Connect on) or on Connect: one refresh, skipped while recent figures exist.
+  function trackingResume(force = false) {
+    trackingActive = true;
+    return refreshTracking(force);
   }
 
   function connectControls() {
@@ -1455,11 +1629,30 @@
     const c = readConnect();
     const note = text => el('p', { class: 'small muted', text });
     const nodes = [el('h3', { text: localConnect ? 'TTT Connect (local)' : 'TTT Connect' })];
+    const auto = el('input', { type: 'checkbox', 'data-ttt-auto-connect': '1', onchange: () => {
+      settings.autoConnect = auto.checked;
+      saveSettings();
+      scheduleRender();
+    } });
+    auto.checked = settings.autoConnect;
+    nodes.push(el('label', { class: 'choice' }, auto, 'Auto Connect on this device'),
+      note(settings.autoConnect
+        ? 'When a Torn page opens, Hub resumes the sync you already linked and refreshes tracking. It never links an account by itself. If the session expires, Hub links again only with the exact key you used to link, recognised by a one-way fingerprint kept on this device; otherwise choose Load preferences. Kept on this device only and never synced.'
+        : 'Off: from the next page open, Hub starts no sync or tracking until you choose Connect. Kept on this device only and never synced.'));
+    // Auto Connect off (or turned off before this page opened): a saved session waits for the player.
+    const savedSession = (c.token && c.optIn) || (pdaRemember && !c.token);
+    if (!connectActive && savedSession && !pendingLink) {
+      nodes.push(note(c.token ? `Not connected on this page · Player ${c.playerId}` : 'A saved PDA session may be waiting on this device.'),
+        el('button', { class: 'act primary', type: 'button', text: connectBusy ? 'Connecting…' : 'Connect', disabled: connectBusy,
+          'data-ttt-connect': '1', onclick: () => { connectResume(); if (trackingOn()) trackingResume(); } }));
+      if (connectMessage) nodes.push(el('p', { class: 'small', role: 'status', text: connectMessage }));
+      if (c.token) return nodes;
+    }
     if (pendingLink) {
       nodes.push(el('p', { class: 'small', role: 'alert', text: `That key belongs to player ${pendingLink.playerId}, but this Hub last synced player ${c.lastPlayer}. ` +
           `Switching replaces this device's Hub settings with player ${pendingLink.playerId}'s copy, or uploads them if that account has none.` }),
         el('button', { class: 'act primary', type: 'button', text: `Switch to player ${pendingLink.playerId}`, disabled: connectBusy,
-          onclick: () => { const { token, playerId } = pendingLink; connectRun(() => finishLink(token, playerId)); } }),
+          onclick: () => { const { token, playerId, print } = pendingLink; connectRun(() => finishLink(token, playerId, print)); } }),
         el('button', { class: 'act', type: 'button', text: 'Cancel', disabled: connectBusy, onclick: () => connectRun(cancelLink) }));
     } else if (!c.token) {
       const availableKey = pdaAccess ? pdaKey : trackingKey();
@@ -1475,7 +1668,7 @@
       nodes.push(note(`${syncStatus()} · Player ${c.playerId} · Revision ${c.revision}`),
         note(last ? 'Last successful sync on this tab: ' + last : 'No confirmed sync on this tab yet.'),
         el('button', { class: 'act', type: 'button', text: connectBusy ? 'Syncing…' : 'Sync now', disabled: connectBusy,
-          onclick: () => connectRun(() => (JSON.stringify(readPrefs()) !== readConnect().synced ? connectPush() : connectPull())) }),
+          onclick: () => { connectActive = true; connectRun(() => (JSON.stringify(readPrefs()) !== readConnect().synced ? connectPush() : connectPull())); } }),
         el('button', { class: 'act', type: 'button', text: 'Stop syncing', disabled: connectBusy,
           onclick: () => connectRun(() => connectUnlink('Sync stopped. Your settings stay on this device.')) }));
       if (!connectPersists) nodes.push(note(pdaSaved ? 'Saved on this device. Sync resumes when you reopen Torn with the same PDA key.' : 'Session only. Set a key in Torn PDA and allow storage to keep sync after a reload.'));
@@ -2347,7 +2540,7 @@
   function openPanel(tab) {
     if (tab === 'notices' && panelTab !== 'notices') {
       freshNotices = new Set(unreadNotices().map((notice) => notice.id));
-      refreshTracking();
+      if (trackingActive) refreshTracking();
     }
     panelTab = tab;
     render();
@@ -2625,6 +2818,7 @@
     onRemoteChange(NOTICE_CACHE_KEY, () => refreshNotices());
     refreshCatalogue();
     refreshNotices();
+    if (settings.autoConnect) trackingResume();
     connectStart();
     setInterval(() => refreshNotices(), NOTICE_REFRESH);
     document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshNotices(); });
