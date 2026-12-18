@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.12.5
+// @version      0.12.8
 // @description  TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -43,7 +43,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.12.5';
+  const VERSION = '0.12.8';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -334,7 +334,7 @@
 
   function blankTracking() {
     return { player: 0, access: '', fetchedAt: 0, day: '', merits: null, honors: null, medals: null,
-      prayed: null, buys: null, buysAtLeast: false, reasons: {}, usePda: false, cap: 100, types: null };
+      prayed: null, prayedAt: 0, prayerCheckedAt: 0, buys: null, buysAtLeast: false, reasons: {}, usePda: false, cap: 100, types: null };
   }
   function loadTracking() {
     const raw = load(TRACK_KEY, null);
@@ -348,6 +348,10 @@
     t.honors = pair(t.honors, 'owned', 'total');
     t.medals = pair(t.medals, 'owned', 'total');
     t.prayed = typeof t.prayed === 'boolean' ? t.prayed : null;
+    t.prayedAt = positive(t.prayedAt) && t.prayedAt * 1000 <= Date.now() + 60000 ? t.prayedAt : 0;
+    t.prayerCheckedAt = positive(t.prayerCheckedAt) && t.prayerCheckedAt * 1000 <= Date.now() + 60000 ? t.prayerCheckedAt : 0;
+    if (!t.prayerCheckedAt) { t.prayed = null; t.prayedAt = 0; } // 0.12 and older: "prayed today" carries no time
+    if (!t.prayedAt && t.prayed === true) t.prayed = null; // 0.12 and older: "prayed today" carries no time
     t.buys = Number.isSafeInteger(t.buys) && t.buys >= 0 ? t.buys : null;
     t.buysAtLeast = t.buysAtLeast === true;
     t.reasons = t.reasons && typeof t.reasons === 'object' && !Array.isArray(t.reasons) ? t.reasons : {};
@@ -484,13 +488,55 @@
     }
     return { entries, complete: false };
   }
-  const prayerToday = (entries, filter) => entries.some((e) => (filter.log ? true : /pray/i.test(String(e?.details?.title || ''))));
+  // Prayer runs on a rolling 24 hours from the latest confirmed prayer, not the TCT day. The log is read back
+  // PRAYER_LOOKBACK seconds, so "none found" is only certain for that span and only as of the read.
+  const PRAYER_WINDOW = 86400, PRAYER_WARN = 7200, PRAYER_LOOKBACK = 2 * 86400;
+  const latestPrayer = (entries, filter) => entries
+    .filter((e) => (filter.log ? true : /pray/i.test(String(e?.details?.title || ''))))
+    .reduce((latest, e) => Math.max(latest, e.timestamp), 0);
+  // tracking -> { state, due, last, checked }: ok | soon (within 2 h) | overdue (read after the deadline, none
+  // newer) | passed (deadline went by after the last read: not yet confirmed) | unknown (no usable read).
+  // The latest prayer and log check known here: this device's own read for the key in use, joined (when this
+  // device syncs that same player) with TTT Connect's copy, each field the later of the two.
+  function prayerSource() {
+    const t = tracking, c = linked() ? readConnect() : null;
+    const local = trackingOn() && t.prayerCheckedAt && (!c || t.player === c.playerId)
+      ? { prayedAt: t.prayedAt, checkedAt: t.prayerCheckedAt } : { prayedAt: 0, checkedAt: 0 };
+    const remote = c ? prayerEntry(c.playerId).remote : { prayedAt: 0, checkedAt: 0 };
+    return { prayedAt: Math.max(local.prayedAt, remote.prayedAt), checkedAt: Math.max(local.checkedAt, remote.checkedAt),
+      synced: remote.checkedAt > local.checkedAt };
+  }
+  function prayerStatus(now = Date.now()) {
+    const src = prayerSource(), nowS = Math.floor(now / 1000), checked = src.checkedAt; // last successful log read
+    const from = { synced: src.synced };
+    if (!checked) return { ...from, state: 'unknown', due: 0, last: 0, checked };
+    if (!src.prayedAt) return { ...from, state: 'overdue', due: 0, last: 0, checked };
+    const due = src.prayedAt + PRAYER_WINDOW, base = { ...from, due, last: src.prayedAt, checked };
+    if (nowS >= due) return { ...base, state: checked >= due ? 'overdue' : 'passed' };
+    return { ...base, state: nowS >= due - PRAYER_WARN ? 'soon' : 'ok' };
+  }
+  // A threshold went by since the last read (warning window or deadline): read again, a newer prayer may exist.
+  // Once per threshold: a failed read also counts as the attempt, so a dead connection isn't retried every minute.
+  function prayerRecheck(now = Date.now(), triedMs = tracking.fetchedAt) {
+    const p = prayerStatus(now), tried = Math.floor(triedMs / 1000);
+    if (p.state === 'passed') return tried < p.due;
+    return p.state === 'soon' && tried < p.due - PRAYER_WARN;
+  }
+  // Seconds -> "14:05 TCT", with the TCT date when it is not today.
+  function tctTime(sec, now = Date.now()) {
+    const d = new Date(sec * 1000), iso = d.toISOString();
+    const date = iso.slice(0, 10) === new Date(now).toISOString().slice(0, 10) ? ''
+      : ` ${d.getUTCDate()} ${d.toLocaleString('en', { month: 'short', timeZone: 'UTC' })}`;
+    return `${iso.slice(11, 16)} TCT${date}`;
+  }
+  // Which prayer a dismissal covers: the deadline it was dismissed for, never the calendar day.
+  const prayerCycle = (p = prayerStatus()) => (p.last ? `at:${p.last}` : p.state === 'unknown' ? 'unknown' : `none:${p.checked}`);
 
   // Refresh everything once. Each part fails on its own, so a lower-access key still fills what it can.
   let activeTrackKey = '';
   async function refreshTracking(force = false) {
     if (!trackingOn() || trackBusy) return;
-    if (!force && tracking.fetchedAt && Date.now() - tracking.fetchedAt < TRACK_STALE && tracking.day === dayKey()) return;
+    if (!force && tracking.fetchedAt && Date.now() - tracking.fetchedAt < TRACK_STALE && tracking.day === dayKey() && !prayerRecheck()) return;
     if (Date.now() - trackLastRun < TRACK_GAP) { if (force) { trackMessage = 'Please wait a minute between refreshes.'; scheduleRender(); } return; }
     trackBusy = true;
     trackLastRun = Date.now();
@@ -499,6 +545,7 @@
     trackMessage = '';
     scheduleRender();
     const day = dayKey(), from = Math.floor(Date.parse(`${day}T00:00:00Z`) / 1000);
+    const readAt = Math.floor(Date.now() / 1000);
     const next = { ...blankTracking(), usePda: tracking.usePda, cap: tracking.cap, types: tracking.types, day };
     const reasons = {};
     const attempt = async (name, task) => {
@@ -542,8 +589,11 @@
           next.types = types;
           const filter = types.prayer.length ? { log: types.prayer.join(',') } : types.prayerCat ? { cat: String(types.prayerCat) } : null;
           if (!filter) { reasons.prayer = 'Torn lists no prayer log.'; return; }
-          const { entries, complete } = await readToday(filter, from);
-          next.prayed = prayerToday(entries, filter) ? true : complete ? false : null;
+          const { entries, complete } = await readToday(filter, readAt - PRAYER_LOOKBACK);
+          // Entries come newest first, so a prayer found on a cut-short read is still the latest one.
+          next.prayedAt = latestPrayer(entries, filter);
+          next.prayed = next.prayedAt ? readAt - next.prayedAt < PRAYER_WINDOW : complete ? false : null;
+          if (next.prayed !== null) next.prayerCheckedAt = readAt;
         });
         await attempt('shops', async () => {
           const types = await logFilters();
@@ -561,10 +611,21 @@
       }
     } finally {
       delete next.logs;
+      // A failed prayer read keeps the same player's last confirmed prayer: it stays true, only possibly older.
+      if (!next.prayedAt && next.prayed === null && tracking.prayedAt && (!next.player || next.player === tracking.player)) {
+        next.prayedAt = tracking.prayedAt;
+        next.prayerCheckedAt = tracking.prayerCheckedAt;
+        next.prayed = Math.floor(Date.now() / 1000) - tracking.prayedAt < PRAYER_WINDOW;
+      }
       next.reasons = reasons;
       next.fetchedAt = Date.now();
       // Only keep the result if the key did not change while it ran.
-      if (usedKey === trackingKey()) saveTracking({...next,cap:tracking.cap});
+      if (usedKey === trackingKey()) {
+        saveTracking({...next,cap:tracking.cap});
+        // Share this read through TTT Connect only when it is fresh (made just now, not carried over) and Torn
+        // confirmed the key belongs to the player this device syncs.
+        if (next.prayerCheckedAt === readAt && positive(next.player)) offerPrayer(next.player, next.prayedAt, readAt);
+      }
       activeTrackKey = '';
       trackBusy = false;
       scheduleRender();
@@ -576,12 +637,31 @@
   function effectiveDaily() {
     const own = trackingOn() && tracking.day === today ? tracking : {};
     return {
-      prayed: typeof own.prayed === 'boolean' ? own.prayed : null,
       buys: Number.isSafeInteger(own.buys) && own.buys >= 0 ? own.buys : null,
       cap: tracking.cap,
     };
   }
 
+  function prayerCell(cell, reason) {
+    const p = prayerStatus();
+    const value = { ok: '✓ Due ' + (p.due ? tctTime(p.due).replace(' TCT', '') : ''), soon: 'Due ' + (p.due ? tctTime(p.due).replace(' TCT', '') : ''),
+      overdue: 'Overdue', passed: 'Checking', unknown: '?' }[p.state];
+    const why = p.last ? `Last prayer ${tctTime(p.last)} · due ${tctTime(p.due)}` : p.state === 'overdue' ? 'No prayer in your log in the last 48 hours' : reason;
+    return cell('Prayer', value, why);
+  }
+  // One line under Progress: the deadline, the last log check behind it and whether the reminder is on.
+  // Shown on sync-only devices too, where the times come from TTT Connect.
+  function prayerLine() {
+    const p = prayerStatus();
+    if (p.state === 'unknown' && !linked() && !trackingOn()) return [];
+    const head = { ok: `Prayer due by ${p.due ? tctTime(p.due) : ''}`, soon: `Prayer due by ${p.due ? tctTime(p.due) : ''}`,
+      overdue: 'Prayer overdue', passed: 'Prayer deadline passed · checking', unknown: 'Prayer deadline unknown' }[p.state];
+    const check = p.checked ? `Last log check ${tctTime(p.checked)}${p.synced ? ' via TTT Connect' : ' on this device'}` : 'No log check yet';
+    const parts = [check, `Reminder ${prefs.prayer ? 'on' : 'off'}`];
+    if (linked() && prayerMessage) parts.push(prayerMessage);
+    return [el('div', { class: 'row', 'data-ttt-prayer': p.state },
+      el('div', { class: 'info' }, el('div', { class: 'name', text: head }), el('div', { class: 'desc', text: parts.join(' · ') })))];
+  }
   // Compact progress for the top of Notices. Unknown shows as "?" with the reason; zero shows as 0.
   function trackingRows() {
     if (!trackingOn() && !tracking.fetchedAt) return [];
@@ -594,7 +674,7 @@
       cell('Merits', t.merits ? `${t.merits.available} free · ${t.merits.used} used` : '?', r.merits),
       cell('Honors', of(t.honors), r.honors),
       cell('Medals', of(t.medals), r.medals),
-      cell('Prayer', d.prayed === null ? '?' : d.prayed ? '✓ Today' : 'Not yet', sameDay ? r.prayer : 'Not read since midnight TCT'),
+      prayerCell(cell, r.prayer),
       cell('Shop buys', d.buys === null ? '?' : `${t.buysAtLeast && sameDay && d.buys === t.buys ? '≥' : ''}${d.buys}/${d.cap}`, sameDay ? r.shops : 'Not read since midnight TCT'),
     ];
     const when = t.fetchedAt ? `Updated ${new Date(t.fetchedAt).toISOString().slice(11, 16)} TCT` : 'Not loaded yet';
@@ -621,6 +701,7 @@
     const note = (text) => el('p', { class: 'small muted', text });
     const nodes = [el('h3', { text: 'Torn API key' }),
       connectAvailable && note('Use key & sync loads your Dashboard settings and starts tracking. TTT Connect passes your key once to Account Manager to verify your Torn ID. No account login is needed. The server never saves your key. Sync only skips tracking. Tracking only sends your key directly to Torn.'),
+      connectAvailable && note('While sync is on, each fresh log read for your synced player also sends TTT Connect two times: your latest prayer and when the log was checked. No log entries, IDs or keys are sent. Your other synced devices use them for the prayer timer.'),
       note('Minimal access shows merits, honors and medals. Prayer and city shop buys need log access.'),
       el('a', { href: 'https://www.torn.com/preferences.php#tab=api', target: '_blank', rel: 'noopener noreferrer', text: 'Manage keys on Torn' })];
     if (pdaAccess) {
@@ -673,23 +754,37 @@
     return nodes;
   }
 
+  // [key, text, detail]. Prayer follows the rolling 24 hours; shop buys still reset at midnight TCT.
+  function prayerReminder(p) {
+    const checked = p.checked ? ` · log checked ${tctTime(p.checked)}` : '';
+    if (p.state === 'soon') return [`Prayer due by ${tctTime(p.due)}`, `24 hours from your last prayer at ${tctTime(p.last)}`];
+    if (p.state === 'passed') return [`Prayer deadline ${tctTime(p.due)} has passed`, `Last confirmed prayer ${tctTime(p.last)} · checking your log for a newer one`];
+    if (p.state === 'overdue') return p.last
+      ? [`Prayer overdue since ${tctTime(p.due)}`, `Last confirmed prayer ${tctTime(p.last)}${checked}`]
+      : ['Prayer overdue', `No prayer in your log in the last 48 hours${checked}`];
+    if (p.state === 'unknown') return ['Check prayer · no log yet', tracking.reasons?.prayer || 'The Hub can\'t read your log, so your 24-hour deadline is unknown.'];
+    return null;
+  }
   function reminders() {
     const log = effectiveDaily();
-    const hidden = muted.day === today ? muted : {};
     const result = [];
-    if (prefs.prayer && !hidden.prayer && !log.prayed)
-      result.push(['prayer', log.prayed === false ? 'Prayer due today' : 'Check prayer for today · no log yet']);
-    if (prefs.shops && !hidden.shops && (log.buys == null || log.buys < log.cap))
-      result.push(['shops', log.buys == null ? 'Check city shop buys · no log yet' : (log.cap - log.buys) + ' city shop buys left']);
+    const p = prayerStatus();
+    const prayer = prefs.prayer && muted.prayer !== prayerCycle(p) && prayerReminder(p);
+    if (prayer) result.push(['prayer', ...prayer]);
+    if (prefs.shops && !(muted.day === today && muted.shops) && (log.buys == null || log.buys < log.cap))
+      result.push(['shops', log.buys == null ? 'Check city shop buys · no log yet' : (log.cap - log.buys) + ' city shop buys left', 'Resets at midnight TCT']);
     return result;
   }
   function reminderRows() {
-    return reminders().map(([key, text]) => el('div', { class: 'row' },
+    return reminders().map(([key, text, detail]) => el('div', { class: 'row' },
       el('div', { class: 'info' }, el('div', { class: 'name', text }),
-        el('div', { class: 'desc', text: 'Resets at midnight TCT' })),
-      el('button', { class: 'act', type: 'button', text: 'Dismiss today', onclick: () => {
+        el('div', { class: 'desc', text: detail })),
+      el('button', { class: 'act', type: 'button', text: key === 'prayer' ? 'Dismiss' : 'Dismiss today',
+        title: key === 'prayer' ? 'Hide until your next prayer or a new log result' : null, onclick: () => {
         const last = load(MUTED, {});
-        muted = { ...(last.day === today ? last : {}), day: today, [key]: true };
+        // Shop dismissals end at midnight TCT; a prayer dismissal lasts for that prayer's deadline.
+        const kept = last.day === today ? last : { prayer: last.prayer };
+        muted = key === 'prayer' ? { ...kept, day: today, prayer: prayerCycle() } : { ...kept, day: today, shops: true };
         save(MUTED, muted);
         scheduleRender();
       } })));
@@ -863,9 +958,14 @@
       tracking = loadTracking();
       scheduleRender();
     });
-    let url = location.href;
+    let url = location.href, prayerState = prayerStatus().state;
     setInterval(() => {
       if (url !== location.href) { url = location.href; scheduleScan(); }
+      // Prayer thresholds pass by the clock, not by midnight: redraw on a change and re-read the log once.
+      const state = prayerStatus().state;
+      if (state !== prayerState) { prayerState = state; scheduleRender(); }
+      if (prefs.prayer && !document.hidden && trackingOn() && prayerRecheck()) refreshTracking();
+      if (prefs.prayer && !document.hidden && linked() && prayerRecheck(Date.now(), prayerTriedAt)) prayerSync();
       if (today !== dayKey()) {
         today = dayKey();
         scheduleRender();
@@ -1107,6 +1207,7 @@
     if (response.status === 401) { await lostLink(); return; }
     if (response.status !== 200 || !validDoc(response.data)) throw new Error(`TTT Connect sent an unexpected reply (HTTP ${response.status}).`);
     const adopted = adoptServer(response.data);
+    if (depth === 0) prayerSync(); // its own request: preferences never wait on it or fail with it
     if (adopted && JSON.stringify(readPrefs()) === readConnect().synced) confirmSync(c.token);
     else if (depth < 2) await connectPush(depth + 1); // local edits on top of the server copy, or a first upload
     else throw new Error('Could not confirm settings. Try Sync now.');
@@ -1136,6 +1237,90 @@
     writeConnect(next);
     confirmSync(c.token);
     connectMessage = '';
+  }
+
+  // ---- Prayer sync: the latest prayer and log check, per player, on its own Connect route ----
+  // GET/PUT /v1/prayer carry exactly { prayedAt, checkedAt } in UNIX seconds (0 = none). TTT Connect keeps the
+  // later of each. Only this device's own fresh Torn log reads for the linked player are sent: never log entries,
+  // IDs, keys, typed times, older stored figures, or values that came from the server. Preferences sync never
+  // waits on it, and an unavailable route leaves preferences untouched.
+  const PRAYER_SYNC = CONNECT_KEY + '.prayer.v1';
+  const PRAYER_PLAYERS = 5;
+  let prayerBusy = false, prayerTriedAt = 0, prayerRetryAt = 0, prayerMessage = '';
+  const prayerPair = (v, slack = 300) => plainObject(v) && Number.isSafeInteger(v.prayedAt) && Number.isSafeInteger(v.checkedAt)
+    && v.prayedAt >= 0 && v.checkedAt >= 0 && v.prayedAt <= v.checkedAt && v.checkedAt <= Math.floor(Date.now() / 1000) + slack;
+  const zeroPrayer = () => ({ prayedAt: 0, checkedAt: 0 });
+  const laterPrayer = (a, b) => ({ prayedAt: Math.max(a.prayedAt, b.prayedAt), checkedAt: Math.max(a.checkedAt, b.checkedAt) });
+  function prayerBook() {
+    const raw = load(PRAYER_SYNC, {});
+    const book = {};
+    if (plainObject(raw)) for (const [id, e] of Object.entries(raw)) {
+      if (!itemId(id) || !plainObject(e)) continue;
+      book[id] = { remote: prayerPair(e.remote) ? { prayedAt: e.remote.prayedAt, checkedAt: e.remote.checkedAt } : zeroPrayer(),
+        pending: prayerPair(e.pending) && e.pending.checkedAt > 0 ? { prayedAt: e.pending.prayedAt, checkedAt: e.pending.checkedAt } : null,
+        at: timestamp(e.at) ? e.at : 0 };
+    }
+    return book;
+  }
+  const prayerEntry = playerId => prayerBook()[playerId] || { remote: zeroPrayer(), pending: null, at: 0 };
+  function savePrayerEntry(playerId, entry) {
+    const book = { ...prayerBook(), [playerId]: { ...entry, at: Date.now() } };
+    const keep = Object.entries(book).sort((a, b) => b[1].at - a[1].at).slice(0, PRAYER_PLAYERS);
+    save(PRAYER_SYNC, Object.fromEntries(keep));
+  }
+  const pendingPrayer = () => linked() && Boolean(prayerEntry(readConnect().playerId).pending);
+  // A fresh read by a key Torn tied to `player`: queued, then sent if this device syncs that player. The last
+  // fresh read of this tab is also held in memory, so linking right after it (Use key & sync) can still share it.
+  let freshPrayer = null;
+  function offerPrayer(player, prayedAt, checkedAt) {
+    freshPrayer = { player, prayedAt, checkedAt };
+    const c = readConnect();
+    if (!linked() || c.playerId !== player) return;
+    const value = { prayedAt, checkedAt };
+    if (!prayerPair(value, 60) || !checkedAt) return;
+    const entry = prayerEntry(player);
+    savePrayerEntry(player, { ...entry, pending: entry.pending ? laterPrayer(entry.pending, value) : value });
+    prayerRetryAt = 0;
+    prayerSync({ pull: false });
+  }
+  // Send any queued read, else (pull) read Connect's copy. Never throws; a failure keeps the queue for later.
+  async function prayerSync({ pull = true } = {}) {
+    if (!linked() || prayerBusy || Date.now() < prayerRetryAt) return;
+    const c = readConnect(), token = c.token, player = c.playerId;
+    const sent = prayerEntry(player).pending;
+    if (!sent && !pull) return;
+    prayerBusy = true;
+    prayerTriedAt = Date.now();
+    try {
+      const response = sent
+        ? await connectRequest('PUT', '/v1/prayer', { token, body: { prayedAt: sent.prayedAt, checkedAt: sent.checkedAt } })
+        : await connectRequest('GET', '/v1/prayer', { token });
+      // Unlinked, relinked or switched player while it ran: drop the reply.
+      if (readConnect().token !== token || readConnect().playerId !== player) return;
+      // A read queued while this request ran is kept: after a GET, or when it differs from what this PUT sent.
+      const queued = () => {
+        const pending = prayerEntry(player).pending;
+        return pending && (!sent || JSON.stringify(pending) !== JSON.stringify(sent)) ? pending : null;
+      };
+      if (response.status !== 200 || !prayerPair(response.data)) {
+        // Connect refused this exact value: drop it, but never a newer read queued meanwhile.
+        if (sent && [400, 422].includes(response.status)) savePrayerEntry(player, { ...prayerEntry(player), pending: queued() });
+        throw new Error(String(response.status));
+      }
+      const entry = prayerEntry(player);
+      const remote = laterPrayer(entry.remote, { prayedAt: response.data.prayedAt, checkedAt: response.data.checkedAt });
+      const still = queued();
+      savePrayerEntry(player, { remote, pending: still });
+      prayerMessage = '';
+      prayerRetryAt = 0;
+      if (still) setTimeout(() => prayerSync({ pull: false }), 0);
+    } catch (_) {
+      prayerMessage = sent ? 'Prayer sync is unavailable. This device\'s latest check is kept and sent later.' : 'Prayer sync is unavailable right now.';
+      prayerRetryAt = Date.now() + 60000;
+    } finally {
+      prayerBusy = false;
+      scheduleRender();
+    }
   }
 
   let connectQueued = false;
@@ -1169,6 +1354,8 @@
     connectMessage = '';
     await savePdaSession(token,playerId);
     await connectPull(); // TTT Connect's copy wins on linking; an empty account gets this device's settings
+    // Use key & sync: the Torn read may have finished before the link did. Share it if it is this player's.
+    if (freshPrayer?.player === playerId && readConnect().playerId === playerId) offerPrayer(playerId, freshPrayer.prayedAt, freshPrayer.checkedAt);
   }
 
   // The only Connect request that carries the API key. `apiKey` is a local value the caller has already cleared from the form.
@@ -1210,6 +1397,8 @@
     confirmedToken = '';
     confirmedAt = 0;
     writeConnect(unlinkedState(c));
+    // Stopping sync drops any prayer check still waiting to be sent for this player.
+    if (c.playerId && prayerEntry(c.playerId).pending) savePrayerEntry(c.playerId, { ...prayerEntry(c.playerId), pending: null });
     connectMessage = message;
     await forgetPdaSession();
     if (c.token) {
@@ -1247,13 +1436,16 @@
     window.addEventListener('offline', () => {
       if (linked()) { lastPull = 0; scheduleRender(); }
     });
-    window.addEventListener('online', () => { if (linked()) { connectWake(); scheduleRender(); } });
+    window.addEventListener('online', () => { if (linked()) { prayerRetryAt = 0; connectWake(); scheduleRender(); } });
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden && pdaAccess) lastPull = 0;
       connectWake();
     });
     // Unsaved edits (after an outage, say) retry every minute; otherwise check for changes every few minutes.
-    setInterval(() => { if (pendingEdits() || Date.now() - lastPull >= PULL_EVERY) connectWake(); }, 60000);
+    setInterval(() => {
+      if (pendingEdits() || Date.now() - lastPull >= PULL_EVERY) connectWake();
+      else if (pendingPrayer() && !document.hidden) prayerSync({ pull: false });
+    }, 60000);
     if (pdaRemember) connectRun(restorePdaSession);
     else connectWake();
   }
@@ -1273,7 +1465,7 @@
       const availableKey = pdaAccess ? pdaKey : trackingKey();
       nodes.push(note('On Dashboard, choose Tools > TTT Hub > Setup Sync. Use a key for that Torn player here to load reminders, highlights and prices. Dashboard can be closed.'));
       if (tornKey(availableKey)) {
-        nodes.push(note('Loading preferences sends this key once through TTT Connect to Account Manager for verification. The server never stores the key. Any valid key for this player can access these preferences.'),
+        nodes.push(note('Loading preferences sends this key once through TTT Connect to Account Manager for verification. The server never stores the key. Any valid key for this player can access these preferences. Sync also keeps your latest prayer time and last log check, so the prayer timer works on every synced device.'),
           el('button', { class: 'act primary', type: 'button', disabled: connectBusy,
             text: connectBusy ? 'Verifying...' : pdaAccess ? 'Load preferences with PDA key' : 'Load preferences with current key',
             onclick: () => connectRun(() => connectSync(availableKey)) }));
@@ -1347,7 +1539,7 @@
 
   // ---- Listing price autofill (synced hub.pricing rules) ----
   // Fills the price field of Item Market "Add listing" rows and Bazaar "Add items" rows from the player's
-  // synced rules. It never submits, never touches quantity or buy inputs, and never overwrites a price it
+  // synced rules. It never submits, touches quantity only when the player presses AutoFill, never touches buy inputs, and never overwrites a price it
   // did not put there. Each controlled field is marked data-ttt-price-rule="<itemId>:<venue>", or "manual"
   // once the player types in it (the standalone Bazaar helper skips marked fields).
   const PRICE_RULE_ATTR = 'data-ttt-price-rule';
@@ -1512,17 +1704,21 @@
   const normalText = node => (node.textContent || node.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
   const addToMarketButton = () => [...document.querySelectorAll('button, input[type="submit"], input[type="button"], a')]
     .find(node => normalText(node) === 'add to market' && node.getClientRects().length);
-  let autoFillButton = null;
+  let autoFillButton = null, autoFillResize = null;
   // Max quantity for a row: Torn's own "max" control next to Qty when there is one, else the "xN" count in the
   // item's name (no count means one). Unique items (a checkbox instead of Qty) are ticked. Page-only changes.
   function setValue(input, value) {
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
     if (setter) setter.call(input, String(value)); else input.value = String(value);
+    if (input.hasAttribute('data-money')) input.setAttribute('data-money', String(value));
     input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: '0', keyCode: 48 }));
     input.dispatchEvent(new Event('change', { bubbles: true }));
   }
-  function rowCount(row) {
-    const label = row.querySelector('[class*="name___"], [class*="title___"], [class*="itemName"], .name');
+  function rowCount(row, qty = null) {
+    const limit = Number(qty?.max || qty?.getAttribute('data-max') || 0);
+    if (positive(limit)) return limit;
+    const label = row.querySelector('[class*="name___"], [class*="title___"], [class*="itemName"], [class*="item-name"], .name, .t-hide');
     const match = (label?.textContent.match(/\bx\s?([\d,]+)\b/i)) || row.textContent.match(/\bx\s?([\d,]+)\b/i);
     const count = match ? Number(match[1].replace(/,/g, '')) : 1;
     return positive(count) ? count : 0;
@@ -1530,8 +1726,8 @@
   // Torn's Qty is the same money-style input as Price: a group with an arrow "max" symbol on the left, a visible
   // text field and a hidden field that holds the value. The arrow fills the whole stack.
   const MONEY_GROUP = '.input-money-group, [class*="inputMoney"], [class*="moneyGroup"]';
-  function fillMaxQty(row) {
-    const price = rowPriceInput(row, 'market');
+  function fillMaxQty(row, venue = 'market') {
+    const price = rowPriceInput(row, venue);
     const priceGroup = price?.closest(MONEY_GROUP) || price?.parentElement;
     const fields = [...row.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])')]
       .filter(input => input !== price && !input.disabled && !input.readOnly && !(priceGroup && priceGroup.contains(input)));
@@ -1542,7 +1738,7 @@
       if (box && !box.checked) box.click();
       return Boolean(box);
     }
-    const count = rowCount(row);
+    const count = rowCount(row, qty);
     const read = () => Number(qty.value.replace(/[^\d]/g, ''));
     const group = qty.closest(MONEY_GROUP) || qty.parentElement?.closest('[class*="amount"], [class*="quantity"], [class*="qty"]') || qty.parentElement;
     const max = group && !(priceGroup && group.contains(priceGroup))
@@ -1567,7 +1763,7 @@
         const result = applyPriceRule(rowPriceInput(row, venue), row, venue, null, true);
         if (result !== 'filled' && result !== 'kept') continue;
         filled += 1;
-        if (!fillMaxQty(row)) missed.push(row);
+        if (!fillMaxQty(row, venue)) missed.push(row);
       }
       // Torn changes this page without notice: leave the markup in the console so a miss can be reported.
       if (missed.length) console.warn('[TTT Hub] AutoFill could not set Qty on', missed.length, 'row(s). First row:', missed[0].outerHTML.slice(0, 4000));
@@ -1592,12 +1788,37 @@
     if (!a.height || !b.width) return;
     autoFillButton.style.top = `${Math.max(4, Math.round(a.top - b.top + (a.height - 34) / 2))}px`;
   }
+  // Bazaar add page: a slim bar of its own just above the item list, button on the right.
+  function bazaarAutoFillBar() {
+    const rows = priceRows('bazaar');
+    if (!rows.length) return null;
+    const list = rows[0].closest('ul.items-cont, [class*="itemsContainner___"], [class*="rowItems___"]') || rows[0].parentElement;
+    let bar = list.previousElementSibling;
+    if (!bar?.hasAttribute('data-ttt-autofill-bar')) {
+      document.querySelector('[data-ttt-autofill-bar]')?.remove();
+      bar = el('div');
+      bar.setAttribute('data-ttt-autofill-bar', '1');
+      bar.style.cssText = 'display:flex;justify-content:flex-end;padding:8px 12px;';
+      list.before(bar);
+    }
+    return bar;
+  }
   function placeAutoFill(venue) {
-    if (venue !== 'market') { autoFillButton?.remove(); return; }
-    const anchor = addToMarketButton();
-    if (!anchor) return;
-    const box = autoFillBox(anchor);
-    if (autoFillButton?.isConnected && autoFillButton.parentElement === box) { positionAutoFill(anchor, box); return; }
+    if (venue !== 'market' && venue !== 'bazaar') {
+      autoFillButton?.remove();
+      document.querySelector('[data-ttt-autofill-bar]')?.remove();
+      return;
+    }
+    let anchor = null, box;
+    if (venue === 'market') {
+      anchor = addToMarketButton();
+      if (!anchor) return;
+      box = autoFillBox(anchor);
+    } else {
+      box = bazaarAutoFillBar();
+      if (!box) return;
+    }
+    if (autoFillButton?.isConnected && autoFillButton.parentElement === box) { if (anchor) positionAutoFill(anchor, box); return; }
     autoFillButton?.remove();
     const button = el('button', { type: 'button', title: 'Fill every listing price and maximum quantity from your TTT pricing rules' });
     button.dataset.tttAutofill = '1';
@@ -1608,12 +1829,16 @@
       + 'letter-spacing:.04em;text-transform:uppercase;cursor:pointer;box-shadow:0 0 0 1px #000';
     button.querySelector('svg').style.cssText = 'width:30px;height:auto;display:block';
     button.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); autoFillAll(button); });
+    autoFillButton = button;
+    if (!autoFillResize) {
+      autoFillResize = () => { const at = autoFillButton?.isConnected && listingVenue() === 'market' && addToMarketButton(); if (at) positionAutoFill(at, autoFillButton.parentElement); };
+      addEventListener('resize', autoFillResize);
+    }
+    if (!anchor) { button.style.position = 'static'; box.append(button); return; }
     if (getComputedStyle(box).position === 'static') box.style.position = 'relative';
     box.append(button);
-    autoFillButton = button;
     positionAutoFill(anchor, box);
   }
-  addEventListener('resize', () => { const anchor = autoFillButton?.isConnected && addToMarketButton(); if (anchor) positionAutoFill(anchor, autoFillButton.parentElement); });
 
   function fillListingPrices() {
     priceTimer = 0;
@@ -2220,7 +2445,7 @@
 
   // Top of Notices: reminders, the dashboard shortcut and a Hub update, above the notices themselves.
   function noticeHeader() {
-    const nodes = [...trackingRows(), ...reminderRows()];
+    const nodes = [...trackingRows(), ...prayerLine(), ...reminderRows()];
     nodes.push(el('div', { class: 'row' },
       (() => { const icon = el('div', { class: 'icon brand-tile' }); icon.innerHTML = TTT_MARK; return icon; })(),
       el('div', { class: 'info' }, el('div', { class: 'name', text: 'That Torn Tool' }), el('div', { class: 'desc', text: 'The TTT web dashboard' })),
