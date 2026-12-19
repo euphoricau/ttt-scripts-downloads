@@ -4,7 +4,7 @@
       "id": "ttt-hub",
       "name": "TTT Hub",
       "description": "TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.",
-      "version": "0.13.3",
+      "version": "0.13.4",
       "tags": [
         "tampermonkey",
         "beta"

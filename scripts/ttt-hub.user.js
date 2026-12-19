@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.13.3
+// @version      0.13.4
 // @description  TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -43,7 +43,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.13.3';
+  const VERSION = '0.13.4';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -1050,9 +1050,26 @@
       .filter(input => !input.disabled && !input.readOnly && input.getClientRects().length && !input.hasAttribute(PRICE_RULE_ATTR));
     return inputs.length === 1 ? inputs[0] : null;
   }
+  const sellerRowSelector = '[class*="sellerRow"],[class*="itemListing"],[class*="rowWrapper"]';
+  function listingPrices(row, selector) {
+    return [...row.querySelectorAll(selector)].filter(n => !n.matches('input') && !n.querySelector('input,' + selector)
+      && n.getClientRects().length && getComputedStyle(n).visibility === 'visible');
+  }
   // Stock on offer: the field's max, else one "N available / in stock / left" or "xN" in the listing. Else unknown.
   function listedStock(container, input) {
     const max = wholeNumber(input.max || input.getAttribute('max'));
+    if (container.matches(sellerRowSelector)) {
+      // Compact Item Market rows can present only a number or "Available: 12".
+      const available = new Set();
+      for (const n of container.querySelectorAll('[class*="available_"],[data-available],[class*="stock_"]')) {
+        if (!n.getClientRects().length) continue;
+        const raw = n.dataset.available || n.innerText || n.getAttribute('aria-label') || '';
+        const m = raw.trim().match(/^(?:(?:available|stock|in stock)\s*:?\s*|[x×]\s*)?([\d,]+)(?:\s*(?:available|in stock|left|[x×]))?$/i);
+        if (m && positive(wholeNumber(m[1]))) available.add(wholeNumber(m[1]));
+      }
+      if (available.size > 1) return NaN;
+      if (available.size) return Math.min(...available, positive(max) ? max : Infinity);
+    }
     if (positive(max)) return max;
     // Text pieces joined with spaces, so "$900" and "5 available" in neighbouring cells never read as 9005.
     const pieces = [], walk = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
@@ -1065,6 +1082,11 @@
   // The smallest box around one listing that holds its quantity field: a bazaar card's buy menu can sit beside
   // the description that holds the price. It must contain exactly one price, so it never spans two listings.
   function listingBox(start, priceSel) {
+    const seller = start.closest(sellerRowSelector);
+    if (seller && priceSel === priceSelector) {
+      const visible = listingPrices(seller, priceSel);
+      return visible.length === 1 && visible[0] === start ? seller : null;
+    }
     for (let box = start, depth = 0; box && box !== document.body && depth < 5; box = box.parentElement, depth++) {
       if (box.querySelectorAll(priceSel).length > 1 && box !== start) return null;
       if (quantityInput(box)) return box;
@@ -1104,7 +1126,7 @@
     const found = new Set(), cards = new Set(), hits = [];
     if ((market || bazaar) && (Object.keys(prefs.targets).length || (prefs.npc && prices.size))) {
       observer.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true,
-        attributeFilter: ['src', 'data-src', 'srcset', 'aria-controls', 'alt', 'data-item', 'data-item-id', 'data-itemid', 'data-unit-price'] });
+        attributeFilter: ['src', 'data-src', 'srcset', 'aria-controls', 'alt', 'data-item', 'data-item-id', 'data-itemid', 'data-unit-price', 'data-money', 'data-available', 'max', 'disabled', 'hidden', 'aria-expanded', 'aria-hidden'] });
       const selected = location.href.match(/[?&#/]itemID=(\d+)(?:[&#/]|$)/i)?.[1];
       const selector = bazaar ? bazaarPrices : priceSelector;
       for (const node of document.querySelectorAll(selector)) {
@@ -1154,6 +1176,10 @@
       if (event.isTrusted && input instanceof HTMLInputElement) typedQty.add(input);
     }, true);
     scan();
+    // PDA expands some buy controls using only a CSS class change.
+    document.addEventListener('click', event => {
+      if (event.isTrusted && event.target.closest?.(sellerRowSelector)) scheduleScan();
+    }, true);
     addEventListener('hashchange', scheduleScan);
     addEventListener('popstate', scheduleScan);
     onRemoteChange(PREF, () => { prefs = readPrefs(); scheduleScan(); scheduleRender(); connectChanged(true); });
@@ -1829,17 +1855,16 @@
     if (event.button !== 0 || event.ctrlKey || event.shiftKey || event.altKey || event.metaKey ||
         document.hidden || performance.now() - lastPurchase < 750) return;
     const buy = event.target.closest?.(buyControls);
-    if (!buy || !usableBuy(buy) || !(/^buy(?: now)?$/i.test(controlText(buy)) ||
-        (!controlText(buy) && buy.matches('[class*="buyButton_"]')))) return;
+    if (!buy || !usableBuy(buy) || !(/^buy(?: now| item(?:s)?| this item)?$/i.test(controlText(buy)) ||
+        (buy.matches('[class*="buyButton_"]') && /^buy\b/i.test(controlText(buy) || 'Buy')))) return;
     const url = location.href, mode = settings.oneClick;
     const market = /[?&]sid=itemmarket(?:&|$)/i.test(location.search);
     const bazaar = location.pathname === '/bazaar.php' || /[?&]sid=bazaar(?:&|$)/i.test(location.search);
     if (!(market || bazaar) || /view=(?:add|sell|manage|edit)/i.test(location.hash) ||
         (bazaar && /add|manage|edit/i.test(location.hash))) return;
-    const row = buy.closest(market ? '[class*="sellerRow"],[class*="itemListing"],[class*="rowWrapper"]' : bazaarCards);
+    const row = buy.closest(market ? sellerRowSelector : bazaarCards);
     if (!row || row.querySelector('[class*="isBlockedForBuying_"]')) return;
-    const selector = market ? priceSelector : bazaarPrices;
-    const prices = [...row.querySelectorAll(selector)].filter(n => !n.matches('input') && !n.querySelector(selector) && n.getClientRects().length);
+    const prices = listingPrices(row, market ? priceSelector : bazaarPrices);
     const input = quantityInput(row);
     if (!input || prices.length !== 1) return;
     const price = prices[0], selected = url.match(/[?&#/]itemID=(\d+)(?:[&#/]|$)/i)?.[1];
@@ -1852,27 +1877,42 @@
     const identity = () => [row.dataset.id, row.dataset.listingId, row.dataset.userId,
       row.querySelector('a[href*="profiles.php"]')?.href, row.querySelector('[class*="userInfoBox"]')?.textContent].join('|');
     const seller = identity(), started = performance.now();
-    const candidates = () => [...row.querySelectorAll(buyControls)].filter(b => usableBuy(b) &&
-      (/^(yes|confirm|confirm purchase)$/i.test(controlText(b)) || (!controlText(b) && b.matches('[class*="confirmButton_"]'))));
-    if (candidates().length) return;
+    const dialogs = 'dialog,[role="dialog"],[aria-modal="true"],[class*="confirmDialog"],[class*="confirmationModal"]';
+    const existing = new Set([...document.querySelectorAll(dialogs)].filter(usableBuy));
+    const candidates = root => [...root.querySelectorAll(buyControls)].filter(b => usableBuy(b) &&
+      (/^(yes|confirm|confirm purchase|yes,? buy|yes,? buy now)$/i.test(controlText(b)) || (!controlText(b) && b.matches('[class*="confirmButton_"]'))));
+    if (candidates(row).length) return;
     function finish() {
       if (sequence !== buySequence || mode !== settings.oneClick || document.hidden || location.href !== url ||
-          performance.now() - started > 300 || !row.isConnected || !row.contains(price) || !row.contains(input) ||
+          performance.now() - started > 1000 || !row.isConnected || !row.contains(price) ||
           identify() !== id || identity() !== seller || readPrice() !== unit || wholeNumber(input.value) !== qty ||
           listedStock(row, input) !== stock || !under() || total > walletMoney()) return;
-      const matches = candidates();
-      if (!matches.length) { requestAnimationFrame(finish); return; }
-      if (matches.length !== 1) return;
-      const yes = matches[0];
-      if (yes === buy || yes.closest('[role="dialog"],dialog') && !row.contains(yes.closest('[role="dialog"],dialog'))) return;
-      const group = yes.closest('[class*="confirm" i]:not(button):not([role="button"]),[role="dialog"]') || yes.parentElement;
-      const explicit = yes.matches('[class*="confirmButton_"],.confirm') ||
-        [...group.querySelectorAll(buyControls)].some(b => usableBuy(b) && /^(no|cancel)$/i.test(controlText(b)));
-      if (!explicit || !row.contains(group)) return;
+      const currentInput = quantityInput(row);
+      if (currentInput && currentInput !== input) return;
+      const matches = new Set(candidates(row));
+      for (const dialog of document.querySelectorAll(dialogs)) {
+        if (!existing.has(dialog) && usableBuy(dialog)) for (const b of candidates(dialog)) matches.add(b);
+      }
+      if (!matches.size) { requestAnimationFrame(finish); return; }
+      if (matches.size !== 1) return;
+      const [yes] = matches;
+      if (yes === buy) return;
+      const outside = !row.contains(yes);
+      const group = yes.closest(dialogs) || yes.parentElement.closest('[class*="confirm" i]') || yes.parentElement;
+      if (existing.has(group) || (!outside && !row.contains(group))) return;
+      const paired = [...group.querySelectorAll(buyControls)].some(b => usableBuy(b) && /^(no|cancel)$/i.test(controlText(b)));
+      if (!paired && !yes.matches('[class*="confirmButton_"],.confirm')) return;
       const text = group.innerText || '';
       const amounts = [...text.matchAll(/\$\s*([\d,]+(?:\.\d+)?)/g)].map(m => wholeNumber(m[1]));
-      const count = text.match(/(?:buy|purchase|qty:?)\s*([\d,]+)\b/i);
+      const count = text.match(/(?:buy|purchase|qty:?|buying)\s*([\d,]+)\b/i) || text.match(/\b([\d,]+)\s*[x×]/i);
       if (amounts.some(n => n !== total) || (count && wholeNumber(count[1]) !== qty)) return;
+      // A detached prompt needs explicit matching purchase details, never just a generic Yes.
+      if (outside || !row.contains(input)) {
+        if (!paired || !amounts.length || !count || !/\b(buy|buying|purchase)\b/i.test(text)) return;
+        const promptId = rowId(group);
+        if (promptId === false || (promptId && String(promptId) !== String(id))) return;
+        if (outside && !promptId && !(group.id && buy.getAttribute('aria-controls') === group.id)) return;
+      }
       ++buySequence;
       lastPurchase = performance.now();
       // If Confirm replaces Buy under the cursor, ignore the second half of a double click.
