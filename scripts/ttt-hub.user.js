@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.13.0
+// @version      0.13.2
 // @description  TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -43,7 +43,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.13.0';
+  const VERSION = '0.13.2';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -119,6 +119,10 @@
       theme: Object.hasOwn(THEMES, saved.theme) ? saved.theme : DEFAULT_THEME,
       // Device-local, never synced: resume a previously linked TTT Connect session and tracking on page open.
       autoConnect: saved.autoConnect !== false,
+      // Device-local purchase assist, off unless the player turns it on here. Never synced.
+      autoQty: saved.autoQty === true,
+      // 1-Click Buy (No Confirmation): 'off' (default), 'ceiling' (price ceiling items only) or 'all'. Device-local.
+      oneClick: ['off', 'ceiling', 'all'].includes(saved.oneClick) ? saved.oneClick : 'off',
     };
   }
   let settings = loadSettings();
@@ -161,15 +165,27 @@
   const timestamp = n => Number.isSafeInteger(n) && n >= 0 && n <= Date.now() + 60000;
   // Listing price rules (optional hub.pricing): item ID -> { market?, bazaar? }, each venue exactly
   // { flat: dollars }, { mv: basis points of market value, 1..1000000 (105% = 10500) } or
-  // { avg: basis points of average cost, cost: the dollars the Dashboard last worked out from its Finance log }.
-  // At most 1,000 items, and at most 1,000 buy ceilings.
-  const MAX_ITEMS = 1000;
+  // { avg: basis points of average cost, cost: the dollars the Dashboard last worked out from its Finance log }, or
+  // for the Item Market only, the shared profit-after-fees rule { net: profit on cost in basis points (0..1000000),
+  // cost?: whole dollars, fee: market fee in basis points (0..9999) }: gross = ceil(cost × (10000 + net) / (10000 − fee)),
+  // exactly as TTT Connect's net_target. A rule whose price would pass Number.MAX_SAFE_INTEGER is invalid; without
+  // cost (no purchase history yet) it fills nothing rather than assume zero.
+  // Item counts match TTT Connect's MAX_ITEMS: a payload safety bound well above Torn's whole catalogue.
+  const MAX_ITEMS = 10000;
   const isPlain = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-  function pricingVenue(venue) {
+  function pricingVenue(venue, where) {
     if (!isPlain(venue)) return null;
     const keys = Object.keys(venue);
     if (keys.length === 2 && keys.includes('avg') && keys.includes('cost')) {
       return Number.isInteger(venue.avg) && venue.avg >= 1 && venue.avg <= 1000000 && positive(venue.cost) ? { avg: venue.avg, cost: venue.cost } : null;
+    }
+    if (keys.includes('net')) {
+      if (where !== 'market' || !keys.includes('fee') || !keys.every(k => ['net', 'fee', 'cost'].includes(k))) return null;
+      const { net, fee, cost } = venue;
+      if (!Number.isSafeInteger(net) || net < 0 || net > 1000000 || !Number.isSafeInteger(fee) || fee < 0 || fee > 9999) return null;
+      if (!keys.includes('cost')) return { net, fee };
+      if (!positive(cost) || !netPrice({ net, cost, fee })) return null;
+      return { net, cost, fee };
     }
     if (keys.length !== 1) return null;
     if (keys[0] === 'flat' && positive(venue.flat)) return { flat: venue.flat };
@@ -187,7 +203,7 @@
       if (!venues.length || venues.some(v => v !== 'market' && v !== 'bazaar')) return null;
       rules[id] = {};
       for (const v of venues) {
-        const clean = pricingVenue(rule[v]);
+        const clean = pricingVenue(rule[v], v);
         if (!clean) return null;
         rules[id][v] = clean;
       }
@@ -343,7 +359,9 @@
   }
   let names = nameIndex();
   let today = dayKey();
-  const companionUrl = (BASE_URL.startsWith('http://127.0.0.1:8765') ? 'http://127.0.0.1:3003/' : DASHBOARD_URL) + '#hub';
+  const dashboardBase = BASE_URL.startsWith('http://127.0.0.1:8765') ? 'http://127.0.0.1:3003/' : DASHBOARD_URL;
+  const companionUrl = dashboardBase + '#hub';
+  const pricingUrl = dashboardBase + '#pricing'; // Dashboard > Finance > Pricing
   // Torn PDA injects this placeholder at runtime. Keep it out of storage,
   // URLs and DOM events. Tracking requires separate opt-in.
   const pdaKey = '###PDA-APIKEY###';
@@ -419,7 +437,7 @@
       ' NPC · ' + catalogueData.items.filter(validExport).length + ' Export · ' + new Date(catalogueData.updatedAt).toLocaleDateString();
     if (tornKey(priceKey())) return 'Open the Item Market or a bazaar to load shop prices.';
     if (IS_PDA) return 'No shop prices. Set a Torn key in PDA and reload this tab.';
-    return 'No shop prices. Add a Torn API key below to load them from Torn.';
+    return 'No shop prices. Add a Torn API key in Settings › General to load them from Torn.';
   }
 
   function updatePrefs(changes) {
@@ -912,7 +930,10 @@
 
   // Mark unit prices without editing Torn's text, inputs or click handlers.
   const rows = '[class*="sellerRow"], [class*="rowWrapper"], [class*="itemRow"], [class*="itemWrapper"], [class*="itemListing"], [class*="itemInfoWrapper"], [class*="bazaarItem"], [class*="itemCard"], li[data-item], [class*="item___"], [class*="row___"], .items-list > li, [data-item-id], [data-itemid]';
-  const priceSelector = '[data-unit-price], .price, [class*="priceAndTotal"] > span:first-of-type, [class*="itemPrice___"], [class*="priceValue"], [class*="price___"], [class*="priceMobile___"], [class*="priceContainer"], [class*="unitPrice"]';
+  // TornW3B "Bazaars in Item Market" (Weav3r, 4.1.x) adds bazaar cards to the Item Market: price in
+  // .bazaar-card-price ("$1,234" then a "×5" quantity span), item ID on the .bazaar-info-container[data-itemid].
+  const COMPANION_PRICE = '.bazaar-listing-card .bazaar-card-price';
+  const priceSelector = COMPANION_PRICE + ', [data-unit-price], .price, [class*="priceAndTotal"] > span:first-of-type, [class*="itemPrice___"], [class*="priceValue"], [class*="price___"], [class*="priceMobile___"], [class*="priceContainer"], [class*="unitPrice"]';
   const money = n => '$' + n.toLocaleString('en-US');
   function deal(id, unit) {
     if (!positive(unit) || !itemId(id)) return '';
@@ -1010,12 +1031,77 @@
   const markedCards = new Set();
   const marked = new Set();
   let scanTimer, observer;
+
+  // ---- Auto Populate QTY (device setting, off by default) ----
+  // On buy pages, a listing strictly below the player's buy ceiling gets the most they can afford, up to the
+  // listed stock and the field's own limit, in its quantity field. Only an untouched field is filled; a field
+  // the player typed in is theirs. Missing price, stock, money or an ambiguous field means no change. It never
+  // clicks, submits or sends anything: the player still presses Buy and confirms on Torn.
+  const typedQty = new WeakSet();
+  const filledQty = new Map(); // quantity input -> the value this Hub wrote
+  const wholeNumber = text => { const m = String(text ?? '').trim().match(/^(\d{1,3}(?:,\d{3})+|\d+)$/); return m ? Number(m[1].replace(/,/g, '')) : NaN; };
+  function walletMoney() {
+    const node = document.querySelector('#user-money[data-money], [data-money][id*="user-money"]');
+    const money = wholeNumber(node?.getAttribute('data-money'));
+    return Number.isSafeInteger(money) && money >= 0 ? money : NaN;
+  }
+  function quantityInput(container) {
+    const inputs = [...container.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"])')]
+      .filter(input => !input.disabled && !input.readOnly && input.getClientRects().length && !input.hasAttribute(PRICE_RULE_ATTR));
+    return inputs.length === 1 ? inputs[0] : null;
+  }
+  // Stock on offer: the field's max, else one "N available / in stock / left" or "xN" in the listing. Else unknown.
+  function listedStock(container, input) {
+    const max = wholeNumber(input.max || input.getAttribute('max'));
+    if (positive(max)) return max;
+    // Text pieces joined with spaces, so "$900" and "5 available" in neighbouring cells never read as 9005.
+    const pieces = [], walk = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+    while (walk.nextNode()) pieces.push(walk.currentNode.nodeValue);
+    const text = pieces.join(' ').replace(/\s+/g, ' ');
+    const found = new Set([...text.matchAll(/(\d{1,3}(?:,\d{3})+|\d+)\s*(?:available|in stock|left)\b/gi), ...text.matchAll(/\bx\s?(\d{1,3}(?:,\d{3})+|\d+)\b/gi)]
+      .map(m => Number(m[1].replace(/,/g, ''))).filter(positive));
+    return found.size === 1 ? [...found][0] : NaN;
+  }
+  // The smallest box around one listing that holds its quantity field: a bazaar card's buy menu can sit beside
+  // the description that holds the price. It must contain exactly one price, so it never spans two listings.
+  function listingBox(start, priceSel) {
+    for (let box = start, depth = 0; box && box !== document.body && depth < 5; box = box.parentElement, depth++) {
+      if (box.querySelectorAll(priceSel).length > 1 && box !== start) return null;
+      if (quantityInput(box)) return box;
+    }
+    return null;
+  }
+  const untouched = input => !typedQty.has(input) && (input.value === '' || input.value === input.defaultValue || input.value === '0' || filledQty.get(input) === input.value);
+  function populateQuantities(hits) {
+    const live = new Set();
+    if (settings.autoQty) {
+      const money = walletMoney();
+      for (const { container, unit, ceiling } of hits) {
+        if (!container || !positive(unit) || !positive(ceiling) || !(unit < ceiling)) continue;
+        const input = quantityInput(container);
+        if (!input || !untouched(input)) continue;
+        const stock = listedStock(container, input);
+        if (!positive(stock) || !Number.isSafeInteger(money)) continue;
+        const qty = Math.min(stock, Math.floor(money / unit));
+        if (!positive(qty)) continue;
+        live.add(input);
+        if (input.value !== String(qty)) setValue(input, qty);
+        filledQty.set(input, String(qty));
+      }
+    }
+    // A fill that no longer applies (price rose, ceiling changed, setting off) goes back to Torn's own value.
+    for (const [input, value] of filledQty) {
+      if (live.has(input)) continue;
+      if (input.isConnected && !typedQty.has(input) && input.value === value) setValue(input, input.defaultValue);
+      filledQty.delete(input);
+    }
+  }
   function scan() {
     scanTimer = null;
     const market = /[?&]sid=itemmarket(?:&|$)/i.test(location.search) && !/view=(?:add|sell|manage)/i.test(location.hash);
     const bazaar = (location.pathname === '/bazaar.php' || /[?&]sid=bazaar(?:&|$)/i.test(location.search)) && !/add|manage|edit/i.test(location.hash);
     if (((market || bazaar) && prefs.npc) || (listingVenue() && Object.values(prefs.pricing || {}).some(r=>r[listingVenue()]?.mv))) refreshPrices();
-    const found = new Set(), cards = new Set();
+    const found = new Set(), cards = new Set(), hits = [];
     if ((market || bazaar) && (Object.keys(prefs.targets).length || (prefs.npc && prices.size))) {
       observer.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true,
         attributeFilter: ['src', 'data-src', 'srcset', 'aria-controls', 'alt', 'data-item', 'data-item-id', 'data-itemid', 'data-unit-price'] });
@@ -1027,8 +1113,10 @@
         if (card && card.querySelector('[class*="isBlockedForBuying_"]')) continue;
         const id = card ? bazaarItemId(card) : listingId(node, market && selected);
         if (!id) continue;
-        const label = deal(id, bazaar ? bazaarUnitPrice(node) : unitPrice(node));
+        const unit = bazaar || node.matches(COMPANION_PRICE) ? bazaarUnitPrice(node) : unitPrice(node);
+        const label = deal(id, unit);
         if (!label) continue;
+        if (unit < prefs.targets[id]) hits.push({ container: listingBox(card || node, selector), unit, ceiling: prefs.targets[id] });
         if (card) {
           cards.add(card);
           if (card.dataset.tttBazaarDeal !== label) card.dataset.tttBazaarDeal = label;
@@ -1037,6 +1125,7 @@
         if (node.dataset.tttDeal !== label) node.dataset.tttDeal = label;
       }
     } else observer.disconnect();
+    populateQuantities(hits);
     for (const old of markedCards) if (!cards.has(old)) delete old.dataset.tttBazaarDeal;
     markedCards.clear();
     for (const card of cards) markedCards.add(card);
@@ -1058,6 +1147,11 @@
       '[data-ttt-deal]::after{content:attr(data-ttt-deal);display:block;font:600 11px/1.3 system-ui;white-space:normal;pointer-events:none}'
     }));
     observer = new MutationObserver(scheduleScan);
+    // A quantity the player typed is theirs: Auto Populate QTY never touches it again.
+    document.addEventListener('input', event => {
+      const input = event.composedPath()[0];
+      if (event.isTrusted && input instanceof HTMLInputElement) typedQty.add(input);
+    }, true);
     scan();
     addEventListener('hashchange', scheduleScan);
     addEventListener('popstate', scheduleScan);
@@ -1332,6 +1426,7 @@
     const c = readConnect();
     writeConnect(unlinkedState(c));
     if (c.playerId) save(RELINK_KEY, { playerId: c.playerId });
+    logConnect('Session ended by TTT Connect', 'failed', 'Expired or revoked');
     connectMessage = 'TTT Connect no longer accepts this device. Choose Load preferences to link again.';
     await forgetPdaSession();
   }
@@ -1359,6 +1454,7 @@
     if (response.status === 401) { await lostLink(); return; }
     if (response.status !== 200 || !validDoc(response.data)) throw new Error(`TTT Connect sent an unexpected reply (HTTP ${response.status}).`);
     const adopted = adoptServer(response.data);
+    logConnect('Fetched preferences', 'ok', `Revision ${response.data.revision}`);
     if (depth === 0) prayerSync(); // its own request: preferences never wait on it or fail with it
     if (adopted && JSON.stringify(readPrefs()) === readConnect().synced) confirmSync(c.token);
     else if (depth < 2) await connectPush(depth + 1); // local edits on top of the server copy, or a first upload
@@ -1377,6 +1473,7 @@
     if (response.status === 401) { await lostLink(); return; }
     if (response.status === 409) {
       // Changed elsewhere since this device's last sync: read it, keep non-clashing edits, then retry.
+      logConnect('Saved preferences', 'skipped', 'Changed on another device · merging');
       if (depth < 2) await connectPull(depth + 1);
       else throw new Error('Settings changed again. Try Sync now.');
       return;
@@ -1388,8 +1485,29 @@
       next.synced = JSON.stringify(hub);
       writeConnect(next);
     }
+    logConnect('Saved preferences', 'ok', `Revision ${response.data.revision}`);
     confirmSync(c.token);
     connectMessage = '';
+  }
+
+  // ---- Connect activity: a short local log of what sync did, newest first ----
+  // Fixed action names and outcomes written by this code only: never keys, tokens, preference values or server text.
+  const ACTIVITY_KEY = CONNECT_KEY + '.activity.v1';
+  const ACTIVITY_KEEP = 20;
+  function connectActivity() {
+    const raw = load(ACTIVITY_KEY, []);
+    return (Array.isArray(raw) ? raw : []).filter(e => plainObject(e) && timestamp(e.at) && typeof e.action === 'string'
+      && ['ok', 'failed', 'skipped'].includes(e.outcome) && (e.detail === undefined || typeof e.detail === 'string'))
+      .map(e => ({ at: e.at, action: e.action.slice(0, 60), outcome: e.outcome, ...(e.detail ? { detail: e.detail.slice(0, 120) } : {}) }))
+      .sort((a, b) => b.at - a.at).slice(0, ACTIVITY_KEEP);
+  }
+  function logConnect(action, outcome = 'ok', detail = '') {
+    const entry = { at: Date.now(), action, outcome, ...(detail ? { detail: String(detail).slice(0, 120) } : {}) };
+    const list = connectActivity();
+    // A repeat (a routine pull with nothing new) replaces its earlier copy, so the log keeps distinct events.
+    const same = e => e.action === entry.action && e.outcome === entry.outcome && e.detail === entry.detail;
+    save(ACTIVITY_KEY, [entry, ...list.filter(e => !same(e))].slice(0, ACTIVITY_KEEP));
+    scheduleRender();
   }
 
   // ---- Prayer sync: the latest prayer and log check, per player, on its own Connect route ----
@@ -1464,10 +1582,12 @@
       const remote = laterPrayer(entry.remote, { prayedAt: response.data.prayedAt, checkedAt: response.data.checkedAt });
       const still = queued();
       savePrayerEntry(player, { remote, pending: still });
+      logConnect(sent ? 'Sent prayer check' : 'Fetched prayer check', 'ok');
       prayerMessage = '';
       prayerRetryAt = 0;
       if (still) setTimeout(() => prayerSync({ pull: false }), 0);
-    } catch (_) {
+    } catch (error) {
+      logConnect(sent ? 'Sent prayer check' : 'Fetched prayer check', 'failed', /^\d{3}$/.test(error?.message) ? `HTTP ${error.message}` : 'Not reachable');
       prayerMessage = sent ? 'Prayer sync is unavailable. This device\'s latest check is kept and sent later.' : 'Prayer sync is unavailable right now.';
       prayerRetryAt = Date.now() + 60000;
     } finally {
@@ -1488,6 +1608,7 @@
     } catch (error) {
       syncFailed = true;
       connectMessage = error.message;
+      logConnect('Sync', 'failed', error.message);
     } finally {
       connectBusy = false;
       scheduleRender();
@@ -1505,6 +1626,7 @@
 
   async function finishLink(token, playerId, print = '') {
     writeConnect({ ...blankConnect(), optIn: true, token, playerId, lastPlayer: playerId });
+    logConnect('Linked this device', 'ok', `Player ${playerId}`);
     save(RELINK_KEY, null);
     save(PRINT_KEY, print ? { playerId, print } : null);
     connectActive = true;
@@ -1557,6 +1679,7 @@
     confirmedAt = 0;
     writeConnect(unlinkedState(c));
     save(RELINK_KEY, null); // the player chose to stop: never re-link by itself
+    logConnect('Stopped syncing', 'ok');
     save(PRINT_KEY, null);
     // Stopping sync drops any prayer check still waiting to be sent for this player.
     if (c.playerId && prayerEntry(c.playerId).pending) savePrayerEntry(c.playerId, { ...prayerEntry(c.playerId), pending: null });
@@ -1677,56 +1800,85 @@
     return nodes;
   }
 
+  // General: the Hub dashboard link and reminders. Pricing lives in its own section.
   function companionControls(check) {
     const note = text => el('p', { class: 'small muted', text });
-    const nodes = [
+    return [
       el('h3', { text: 'TTT Hub · Companion' }),
       el('a', { class: 'act primary', href: companionUrl, target: '_blank', rel: 'noopener', text: 'Open Hub dashboard ↗' }),
+      !hasGM ? note('Settings on this device are local to Torn.') : null,
+      check(prefs.prayer, 'Prayer reminder', prayer => updatePrefs({ prayer })),
+      check(prefs.shops, 'City shop buy reminder', shops => updatePrefs({ shops })),
+    ];
+  }
+
+  // ---- 1-Click Buy (No Confirmation) ----
+  // The work plan allows it only where one trusted manual click on one unchanged, visible listing (quantity and total
+  // included) leads to exactly one native purchase request, with no requests on fill or opening Buy, no synthetic click
+  // chains, no direct requests, retries or background purchases. A surface is enabled only once that is proven against
+  // Torn's real markup and request flow. Until then every surface keeps Torn's own confirmation, whatever the mode.
+  // The mode is still saved, per device, so it applies the moment a surface is verified.
+  const ONE_CLICK_SURFACES = [
+    { id: 'market', label: 'Item Market seller listings', verified: false,
+      why: "Torn's buy and confirm markup, and the single request its confirm step sends, haven't been captured from a live page, so one click → one native request can't be proven." },
+    { id: 'bazaar', label: 'Bazaar listings', verified: false,
+      why: "Same as the Item Market: the bazaar buy confirmation and its request haven't been verified on a live page." },
+    { id: 'companion', label: 'TornW3B bazaar cards on the Item Market', verified: false,
+      why: 'These cards have no buy control: they open the seller\'s bazaar, where the bazaar rule applies.' },
+  ];
+  const oneClickActive = surface => settings.oneClick !== 'off' && ONE_CLICK_SURFACES.some(x => x.id === surface && x.verified);
+  function oneClickControls(note) {
+    const modes = [['off', 'Off (default)'], ['ceiling', 'Price ceiling items only'], ['all', 'All listings']];
+    const nodes = [el('h3', { text: '1-Click Buy (No Confirmation)' }),
+      ...modes.map(([value, label]) => el('label', { class: 'choice' },
+        el('input', { type: 'radio', name: 'one-click', value, checked: settings.oneClick === value, 'data-ttt-one-click': value,
+          onchange: () => { settings.oneClick = value; saveSettings(); scheduleRender(); } }), label)),
+      note('This device only, never synced. Even when on, a purchase still needs your own click on one visible listing, and Hub never retries or buys in the background.')];
+    for (const x of ONE_CLICK_SURFACES) {
+      nodes.push(el('div', { class: 'row', 'data-ttt-surface': x.id },
+        el('div', { class: 'info' },
+          el('div', { class: 'name', text: `${x.label}: ${oneClickActive(x.id) ? 'no confirmation' : 'Torn confirmation kept'}` }),
+          el('div', { class: 'desc', text: x.verified ? 'Verified.' : x.why }))));
+    }
+    return nodes;
+  }
+
+  // Pricing: everything about prices, read-only here. Rules and buy ceilings are edited on the Dashboard
+  // (Finance > Pricing) and arrive through TTT Connect; the Hub applies them.
+  function pricingControls(check) {
+    const note = text => el('p', { class: 'small muted', text });
+    const ceilings = Object.keys(prefs.targets).length, rules = Object.keys(prefs.pricing || {}).length;
+    const plural = (n, word) => `${n.toLocaleString('en-US')} ${word}${n === 1 ? '' : 's'}`;
+    const nodes = [
+      el('h3', { text: 'Pricing' }),
+      el('a', { class: 'act primary', href: pricingUrl, target: '_blank', rel: 'noopener', 'data-ttt-pricing-link': '1', text: 'Edit in Dashboard · Finance › Pricing ↗' }),
+      note('Buy ceilings and listing prices are set on the Dashboard and arrive here through TTT Connect sync.'),
       note(priceStatus()),
       tornKey(priceKey()) ? el('button', { class: 'act', type: 'button', text: 'Refresh shop prices', onclick: () => {
         if (Date.now() < retryAt) { priceMessage = 'Please wait a minute between price checks.'; scheduleRender(); return; }
         priceMessage = ''; refreshPrices(true); scheduleRender();
       } }) : null,
-      !hasGM ? note('Settings on this device are local to Torn.') : null,
-      check(prefs.prayer, 'Prayer reminder', prayer => updatePrefs({ prayer })),
-      check(prefs.shops, 'City shop buy reminder', shops => updatePrefs({ shops })),
       check(prefs.npc, 'Highlight NPC and Export deals', npc => updatePrefs({ npc })),
-      note('Green for Torn shops. Blue for the best overseas payout. Gains are per item before travel costs.'),
+      note('Green for Torn shops (NPC). Blue for the best overseas payout (Export). Purple for listings under your buy ceiling. Gains are per item before travel costs.'),
       el('h3', { text: 'Buy ceilings' }),
-      note('Flag listings below this unit price in the Item Market and bazaars. Also editable in Dashboard > Finance > Pricing.')
+      note(ceilings ? `${plural(ceilings, 'buy ceiling')} synced. Item Market and bazaar listings below a ceiling are flagged.` : 'No buy ceilings yet.'),
+      check(settings.autoQty, 'Auto Populate QTY (this device)', value => { settings.autoQty = value; saveSettings(); scheduleScan(); }),
+      note('Off by default. On Item Market and bazaar buy pages, fills an untouched quantity for a listing strictly below your buy ceiling: the most you can afford, up to what is listed. It never buys, never changes a quantity you typed, makes no requests, and skips listings when the price, stock or your money can\'t be read.'),
+      ...oneClickControls(note),
+      el('h3', { text: 'Listing prices' }),
+      note(rules ? `${plural(rules, 'item')} with synced listing prices. Hub fills empty prices on Item Market and Bazaar add pages, and TTT AutoFill applies them all at once. Review and submit the listing yourself.`
+        : 'No listing prices yet. Set them on the Dashboard; they arrive here through TTT Connect sync.'),
+      el('h3', { text: 'Recent TTT Connect activity' }),
     ];
-    const field = (placeholder, max) => el('input', { type: 'text', placeholder, 'aria-label': placeholder,
-      inputmode: 'numeric', maxlength: max, required: true });
-    const id = field('Item ID', 16), price = field('Buy ceiling $', 22);
-    const error = el('div', { role: 'alert', class: 'small' });
-    const form = el('form', { class: 'target', onsubmit: e => {
-      e.preventDefault();
-      const key = id.value.trim(), value = Number(price.value.replace(/[$, ]/g, ''));
-      const targets = readPrefs().targets;
-      if (!itemId(key) || !positive(value) || !/^\$?(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(price.value.trim())) {
-        error.textContent = 'Enter an item ID and a positive whole-dollar price.';
-      } else if (!targets[key] && Object.keys(targets).length >= MAX_ITEMS) {
-        error.textContent = `Remove a buy ceiling first. The limit is ${MAX_ITEMS.toLocaleString('en-US')}.`;
-      } else updatePrefs({ targets: { ...targets, [key]: value } });
-    } }, id, price, el('button', { class: 'act', type: 'submit', text: 'Save' }));
-    nodes.push(form, error);
-    for (const [key, value] of Object.entries(prefs.targets)) {
-      const name = prices.get(Number(key))?.name || 'Item #' + key;
-      nodes.push(el('div', { class: 'row' },
-        el('div', { class: 'info' }, el('div', { class: 'name', text: name }), money(value)),
-        el('button', { class: 'act', text: 'Edit', onclick: () => {
-          id.value = key; price.value = value; price.focus(); price.select();
-        } }),
-        el('button', { class: 'act', text: 'Remove', onclick: () => {
-          const targets = readPrefs().targets;
-          delete targets[key];
-          updatePrefs({ targets });
-        } })));
+    const recent = connectAvailable ? connectActivity().slice(0, 7) : [];
+    if (!recent.length) nodes.push(note(connectAvailable ? 'No sync activity on this device yet.' : 'TTT Connect is not available here.'));
+    for (const e of recent) {
+      nodes.push(el('div', { class: 'row activity', 'data-outcome': e.outcome },
+        el('div', { class: 'info' },
+          el('div', { class: 'name', text: `${e.action} · ${e.outcome === 'ok' ? 'Done' : e.outcome === 'skipped' ? 'Retried' : 'Failed'}` }),
+          el('div', { class: 'desc', text: `${new Date(e.at).toLocaleString()}${e.detail ? ' · ' + e.detail : ''}` }))));
     }
-    const rules = Object.keys(prefs.pricing || {}).length;
-    nodes.push(el('h3', { text: 'Listing prices' }),
-      note(rules ? `${rules} item${rules === 1 ? '' : 's'} with synced listing prices. Hub fills empty prices on Item Market and Bazaar add pages. Choose Use $… to replace a saved price. Review and submit the listing yourself.`
-        : 'No listing prices yet. Set them on the Dashboard; they arrive here through TTT Connect sync.'));
+    nodes.push(note('Kept on this device only: the newest entries, without keys, tokens or your settings.'));
     return nodes;
   }
 
@@ -1812,8 +1964,17 @@
   }
   // A venue rule to whole dollars: flat as is, market value × basis points / 10000, or the saved average cost ×
   // basis points / 10000; nearest dollar, at least 1.
+  // Profit after fees, in whole dollars rounded up: TTT Connect's net_target in BigInt (exact for every safe cost).
+  // 0 when there is no cost or the price would pass Number.MAX_SAFE_INTEGER.
+  function netPrice(rule) {
+    if (!positive(rule?.cost) || !Number.isSafeInteger(rule.net) || rule.net < 0 || !Number.isSafeInteger(rule.fee) || rule.fee < 0 || rule.fee >= 10000) return 0;
+    const top = BigInt(rule.cost) * BigInt(10000 + rule.net), bottom = BigInt(10000 - rule.fee);
+    const amount = (top + bottom - 1n) / bottom;
+    return amount <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(amount) : 0;
+  }
   function rulePrice(rule, marketValue) {
     if (positive(rule?.flat)) return rule.flat;
+    if (rule && Object.hasOwn(rule, 'net')) return netPrice(rule);
     if (Number.isInteger(rule?.avg) && positive(rule?.cost)) {
       const amount = Math.max(1, Math.round(rule.cost * rule.avg / 10000));
       return Number.isSafeInteger(amount) ? amount : 0;
@@ -2350,6 +2511,7 @@
       font: inherit; font-weight: 650; cursor: pointer;
     }
     .tab[aria-selected="true"] { background: var(--raised); color: var(--text); }
+    .tabs.sections { margin: -4px 0 8px; padding: 4px; border: 1px solid var(--line); border-radius: 10px; }
     .tab .n { display: inline-block; min-width: 18px; margin-left: 4px; padding: 0 5px; border-radius: 999px; background: var(--accent); color: var(--on-accent); font-size: 11px; }
     .body { overflow-y: auto; padding: 10px 12px 12px; }
     h3 { margin: 12px 0 6px; color: var(--muted); font-size: 11px; font-weight: 750; letter-spacing: .06em; text-transform: uppercase; }
@@ -2745,6 +2907,7 @@
     return nodes;
   }
 
+  let settingsSection = 'general';
   function renderSettings() {
     // The panel is rebuilt on every change, so put focus back on the option just chosen.
     const refocus = (name) => panel.querySelector(`input[name="${name}"]:checked`)?.focus();
@@ -2771,7 +2934,19 @@
     const check = (checked, label, onchange) => el('label', { class: 'choice' },
       el('input', { type: 'checkbox', checked, onchange: (event) => onchange(event.target.checked) }), label);
 
+    // Sections: add one here to extend Settings. Each renders its own nodes.
+    const sections = [
+      { id: 'general', label: 'General' },
+      { id: 'pricing', label: 'Pricing', render: () => pricingControls(check) },
+    ];
+    if (!sections.some(x => x.id === settingsSection)) settingsSection = 'general';
+    const switcher = el('div', { class: 'tabs sections', role: 'tablist', 'aria-label': 'Settings sections' },
+      ...sections.map(x => el('button', { class: 'tab', type: 'button', role: 'tab', 'aria-selected': String(settingsSection === x.id),
+        'data-section': x.id, onclick: () => { settingsSection = x.id; render(); panel.querySelector(`[data-section="${x.id}"]`)?.focus(); } }, x.label)));
+    const current = sections.find(x => x.id === settingsSection);
+    if (current.render) return [switcher, ...current.render(), el('p', { class: 'meta', text: `TTT Hub v${VERSION}` }), footer()];
     const nodes = [
+      switcher,
       ...connectControls(),
       ...trackingControls(check),
       ...companionControls(check),
