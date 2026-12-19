@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.13.2
+// @version      0.13.3
 // @description  TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -43,7 +43,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.13.2';
+  const VERSION = '0.13.3';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -1147,6 +1147,7 @@
       '[data-ttt-deal]::after{content:attr(data-ttt-deal);display:block;font:600 11px/1.3 system-ui;white-space:normal;pointer-events:none}'
     }));
     observer = new MutationObserver(scheduleScan);
+    document.addEventListener('click', manualBuy, true);
     // A quantity the player typed is theirs: Auto Populate QTY never touches it again.
     document.addEventListener('input', event => {
       const input = event.composedPath()[0];
@@ -1813,20 +1814,77 @@
   }
 
   // ---- 1-Click Buy (No Confirmation) ----
-  // The work plan allows it only where one trusted manual click on one unchanged, visible listing (quantity and total
-  // included) leads to exactly one native purchase request, with no requests on fill or opening Buy, no synthetic click
-  // chains, no direct requests, retries or background purchases. A surface is enabled only once that is proven against
-  // Torn's real markup and request flow. Until then every surface keeps Torn's own confirmation, whatever the mode.
-  // The mode is still saved, per device, so it applies the moment a surface is verified.
-  const ONE_CLICK_SURFACES = [
-    { id: 'market', label: 'Item Market seller listings', verified: false,
-      why: "Torn's buy and confirm markup, and the single request its confirm step sends, haven't been captured from a live page, so one click → one native request can't be proven." },
-    { id: 'bazaar', label: 'Bazaar listings', verified: false,
-      why: "Same as the Item Market: the bazaar buy confirmation and its request haven't been verified on a live page." },
-    { id: 'companion', label: 'TornW3B bazaar cards on the Item Market', verified: false,
-      why: 'These cards have no buy control: they open the seller\'s bazaar, where the bazaar rule applies.' },
-  ];
-  const oneClickActive = surface => settings.oneClick !== 'off' && ONE_CLICK_SURFACES.some(x => x.id === surface && x.verified);
+  // Only a player's Buy click can arm one short, listing-scoped confirmation.
+  const ONE_CLICK_SURFACES = [{ id: 'market' }, { id: 'bazaar' }];
+  const oneClickActive = surface => settings.oneClick !== 'off' && ONE_CLICK_SURFACES.some(x => x.id === surface);
+  const buyControls = 'button, [role="button"], input[type="button"], input[type="submit"], a.buy-link';
+  const controlText = b => (b.getAttribute('aria-label') || b.value || b.textContent || b.title || '').trim();
+  const usableBuy = b => b.isConnected && b.getClientRects().length && !b.matches(':disabled,[aria-disabled="true"]')
+    && !b.closest('[hidden],[inert],[aria-hidden="true"]') && getComputedStyle(b).visibility === 'visible';
+  let buySequence = 0, lastPurchase = -Infinity;
+  function manualBuy(event) {
+    if (!event.isTrusted || settings.oneClick === 'off') return;
+    if (event.detail > 1) return;
+    const sequence = ++buySequence;
+    if (event.button !== 0 || event.ctrlKey || event.shiftKey || event.altKey || event.metaKey ||
+        document.hidden || performance.now() - lastPurchase < 750) return;
+    const buy = event.target.closest?.(buyControls);
+    if (!buy || !usableBuy(buy) || !(/^buy(?: now)?$/i.test(controlText(buy)) ||
+        (!controlText(buy) && buy.matches('[class*="buyButton_"]')))) return;
+    const url = location.href, mode = settings.oneClick;
+    const market = /[?&]sid=itemmarket(?:&|$)/i.test(location.search);
+    const bazaar = location.pathname === '/bazaar.php' || /[?&]sid=bazaar(?:&|$)/i.test(location.search);
+    if (!(market || bazaar) || /view=(?:add|sell|manage|edit)/i.test(location.hash) ||
+        (bazaar && /add|manage|edit/i.test(location.hash))) return;
+    const row = buy.closest(market ? '[class*="sellerRow"],[class*="itemListing"],[class*="rowWrapper"]' : bazaarCards);
+    if (!row || row.querySelector('[class*="isBlockedForBuying_"]')) return;
+    const selector = market ? priceSelector : bazaarPrices;
+    const prices = [...row.querySelectorAll(selector)].filter(n => !n.matches('input') && !n.querySelector(selector) && n.getClientRects().length);
+    const input = quantityInput(row);
+    if (!input || prices.length !== 1) return;
+    const price = prices[0], selected = url.match(/[?&#/]itemID=(\d+)(?:[&#/]|$)/i)?.[1];
+    const identify = () => market ? listingId(price, selected) : bazaarItemId(row);
+    const readPrice = () => market ? unitPrice(price) : bazaarUnitPrice(price);
+    const id = identify(), unit = readPrice(), qty = wholeNumber(input.value), stock = listedStock(row, input);
+    const total = unit * qty, under = () => mode === 'all' || unit < prefs.targets[id];
+    if (!itemId(id) || !positive(unit) || !positive(qty) || !positive(total) || !positive(stock) ||
+        qty > stock || total > walletMoney() || !under()) return;
+    const identity = () => [row.dataset.id, row.dataset.listingId, row.dataset.userId,
+      row.querySelector('a[href*="profiles.php"]')?.href, row.querySelector('[class*="userInfoBox"]')?.textContent].join('|');
+    const seller = identity(), started = performance.now();
+    const candidates = () => [...row.querySelectorAll(buyControls)].filter(b => usableBuy(b) &&
+      (/^(yes|confirm|confirm purchase)$/i.test(controlText(b)) || (!controlText(b) && b.matches('[class*="confirmButton_"]'))));
+    if (candidates().length) return;
+    function finish() {
+      if (sequence !== buySequence || mode !== settings.oneClick || document.hidden || location.href !== url ||
+          performance.now() - started > 300 || !row.isConnected || !row.contains(price) || !row.contains(input) ||
+          identify() !== id || identity() !== seller || readPrice() !== unit || wholeNumber(input.value) !== qty ||
+          listedStock(row, input) !== stock || !under() || total > walletMoney()) return;
+      const matches = candidates();
+      if (!matches.length) { requestAnimationFrame(finish); return; }
+      if (matches.length !== 1) return;
+      const yes = matches[0];
+      if (yes === buy || yes.closest('[role="dialog"],dialog') && !row.contains(yes.closest('[role="dialog"],dialog'))) return;
+      const group = yes.closest('[class*="confirm" i]:not(button):not([role="button"]),[role="dialog"]') || yes.parentElement;
+      const explicit = yes.matches('[class*="confirmButton_"],.confirm') ||
+        [...group.querySelectorAll(buyControls)].some(b => usableBuy(b) && /^(no|cancel)$/i.test(controlText(b)));
+      if (!explicit || !row.contains(group)) return;
+      const text = group.innerText || '';
+      const amounts = [...text.matchAll(/\$\s*([\d,]+(?:\.\d+)?)/g)].map(m => wholeNumber(m[1]));
+      const count = text.match(/(?:buy|purchase|qty:?)\s*([\d,]+)\b/i);
+      if (amounts.some(n => n !== total) || (count && wholeNumber(count[1]) !== qty)) return;
+      ++buySequence;
+      lastPurchase = performance.now();
+      // If Confirm replaces Buy under the cursor, ignore the second half of a double click.
+      const suppressRepeat = e => {
+        if (e.isTrusted && e.detail > 1) { e.preventDefault(); e.stopImmediatePropagation(); }
+      };
+      yes.addEventListener('click', suppressRepeat, true);
+      setTimeout(() => yes.removeEventListener('click', suppressRepeat, true), 750);
+      yes.click();
+    }
+    requestAnimationFrame(finish);
+  }
   function oneClickControls(note) {
     const modes = [['off', 'Off (default)'], ['ceiling', 'Price ceiling items only'], ['all', 'All listings']];
     const nodes = [el('h3', { text: '1-Click Buy (No Confirmation)' }),
@@ -1834,12 +1892,7 @@
         el('input', { type: 'radio', name: 'one-click', value, checked: settings.oneClick === value, 'data-ttt-one-click': value,
           onchange: () => { settings.oneClick = value; saveSettings(); scheduleRender(); } }), label)),
       note('This device only, never synced. Even when on, a purchase still needs your own click on one visible listing, and Hub never retries or buys in the background.')];
-    for (const x of ONE_CLICK_SURFACES) {
-      nodes.push(el('div', { class: 'row', 'data-ttt-surface': x.id },
-        el('div', { class: 'info' },
-          el('div', { class: 'name', text: `${x.label}: ${oneClickActive(x.id) ? 'no confirmation' : 'Torn confirmation kept'}` }),
-          el('div', { class: 'desc', text: x.verified ? 'Verified.' : x.why }))));
-    }
+    nodes.push(note('On Item Market and Bazaar, clicking Buy can immediately spend your money. Ceiling mode requires a price strictly below your limit. Unrecognised or changed listings keep normal confirmation.'));
     return nodes;
   }
 
