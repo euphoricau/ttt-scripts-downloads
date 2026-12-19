@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.13.4
+// @version      0.13.5
 // @description  TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -43,7 +43,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.13.4';
+  const VERSION = '0.13.5';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -414,12 +414,11 @@
     loadingPrices = true;
     retryAt = Date.now() + 60000;
     try {
-      const response = await fetch('https://api.torn.com/v2/torn/items?comment=TTTHub', {
-        headers: { Authorization: 'ApiKey ' + key }, credentials: 'omit', redirect: 'error'
-      });
-      const data = await response.json();
+      // Desktop userscript requests stay outside page fetch wrappers and page CSP.
+      const data = await tornRead('torn/items', {}, key);
+      if (key !== priceKey()) return;
       const items = shopItems(data?.items);
-      if (!response.ok || !items.some(hasQuotes)) throw new Error();
+      if (!items.some(hasQuotes)) throw new Error();
       const next = { source: 'torn', updatedAt: Date.now(), items };
       save(ITEMS, next);
       useCatalog(next);
@@ -528,6 +527,7 @@
     trackMessage = '';
     trackLastRun = 0;
     trackingActive = true;
+    scheduleScan();
     return refreshTracking(true);
   }
 
@@ -535,6 +535,9 @@
   function tornTrack(path, params = {}) {
     const key = trackingKey();
     if (!tornKey(key) || key !== activeTrackKey) return Promise.reject(new Error('Tracking stopped'));
+    return tornRead(path, params, key);
+  }
+  function tornRead(path, params, key) {
     const query = new URLSearchParams({ ...params, comment: 'TTTHub' });
     const url = `${TRACK_API}/${path}?${query}`;
     const fail = (code) => { const error = new Error('Torn API'); error.code = code; return error; };
@@ -1042,7 +1045,10 @@
   const wholeNumber = text => { const m = String(text ?? '').trim().match(/^(\d{1,3}(?:,\d{3})+|\d+)$/); return m ? Number(m[1].replace(/,/g, '')) : NaN; };
   function walletMoney() {
     const node = document.querySelector('#user-money[data-money], [data-money][id*="user-money"]');
-    const money = wholeNumber(node?.getAttribute('data-money'));
+    const raw = node?.getAttribute('data-money') || document.querySelector('#user-money')?.textContent ||
+      document.querySelector('#sidebarroot [aria-label^="Money:" i], #sidebarroot [title^="Money:" i]')?.getAttribute('aria-label') ||
+      document.querySelector('#sidebarroot [title^="Money:" i]')?.title;
+    const money = wholeNumber(raw?.trim().replace(/^(?:Money:\s*)?\$\s*/i, ''));
     return Number.isSafeInteger(money) && money >= 0 ? money : NaN;
   }
   function quantityInput(container) {
@@ -1082,6 +1088,10 @@
   // The smallest box around one listing that holds its quantity field: a bazaar card's buy menu can sit beside
   // the description that holds the price. It must contain exactly one price, so it never spans two listings.
   function listingBox(start, priceSel) {
+    if (priceSel === bazaarPrices) {
+      const outer = start.closest('[class^="item_"],[class*=" item_"],[class*="itemCard"],[class*="bazaarItem"],.items-list > li');
+      if (outer && listingPrices(outer, priceSel).length === 1 && quantityInput(outer)) return outer;
+    }
     const seller = start.closest(sellerRowSelector);
     if (seller && priceSel === priceSelector) {
       const visible = listingPrices(seller, priceSel);
@@ -1176,10 +1186,17 @@
       if (event.isTrusted && input instanceof HTMLInputElement) typedQty.add(input);
     }, true);
     scan();
-    // PDA expands some buy controls using only a CSS class change.
-    document.addEventListener('click', event => {
-      if (event.isTrusted && event.target.closest?.(sellerRowSelector)) scheduleScan();
-    }, true);
+    // Desktop cards can reveal an already mounted input on hover or after a CSS transition.
+    const onReveal = event => {
+      if (!settings.autoQty || !event.target.closest?.(sellerRowSelector + ',' + bazaarCards + ',#bazaarRoot')) return;
+      scheduleScan();
+    };
+    for (const type of ['click','focusin','pointerover','transitionend','animationend']) document.addEventListener(type, onReveal, true);
+    const visibilityObserver = new MutationObserver(records => {
+      if (settings.autoQty && records.some(r => r.target.closest?.('#bazaarRoot') &&
+          (r.target.matches('input') || r.target.querySelector('input')))) scheduleScan();
+    });
+    visibilityObserver.observe(document.body, { subtree:true, attributes:true, attributeFilter:['class','style'] });
     addEventListener('hashchange', scheduleScan);
     addEventListener('popstate', scheduleScan);
     onRemoteChange(PREF, () => { prefs = readPrefs(); scheduleScan(); scheduleRender(); connectChanged(true); });
@@ -1197,6 +1214,7 @@
       trackMemoryKey = tornKey(stored) ? stored : '';
       trackRemembered = Boolean(trackMemoryKey);
       tracking = loadTracking();
+      scheduleScan();
       scheduleRender();
     });
     let url = location.href, prayerState = prayerStatus().state;
@@ -1771,6 +1789,7 @@
   // Tracking on page open (Auto Connect on) or on Connect: one refresh, skipped while recent figures exist.
   function trackingResume(force = false) {
     trackingActive = true;
+    scheduleScan();
     return refreshTracking(force);
   }
 
@@ -1843,8 +1862,9 @@
   // Only a player's Buy click can arm one short, listing-scoped confirmation.
   const ONE_CLICK_SURFACES = [{ id: 'market' }, { id: 'bazaar' }];
   const oneClickActive = surface => settings.oneClick !== 'off' && ONE_CLICK_SURFACES.some(x => x.id === surface);
-  const buyControls = 'button, [role="button"], input[type="button"], input[type="submit"], a.buy-link';
-  const controlText = b => (b.getAttribute('aria-label') || b.value || b.textContent || b.title || '').trim();
+  const buyControls = 'button, [role="button"], input[type="button"], input[type="submit"], a.buy-link, a[class*="confirmButton_"], a[class*="cancelButton_"]';
+  const controlText = b => ((b.matches('input') ? b.value : b.textContent.trim()) || b.getAttribute('aria-label') || b.title || '').trim();
+  let purchaseStatus = '';
   const usableBuy = b => b.isConnected && b.getClientRects().length && !b.matches(':disabled,[aria-disabled="true"]')
     && !b.closest('[hidden],[inert],[aria-hidden="true"]') && getComputedStyle(b).visibility === 'visible';
   let buySequence = 0, lastPurchase = -Infinity;
@@ -1862,43 +1882,62 @@
     const bazaar = location.pathname === '/bazaar.php' || /[?&]sid=bazaar(?:&|$)/i.test(location.search);
     if (!(market || bazaar) || /view=(?:add|sell|manage|edit)/i.test(location.hash) ||
         (bazaar && /add|manage|edit/i.test(location.hash))) return;
-    const row = buy.closest(market ? sellerRowSelector : bazaarCards);
+    purchaseStatus = 'Could not match Buy to a single listing.';
+    const row = market ? buy.closest(sellerRowSelector) :
+      buy.closest('[class^="item_"],[class*=" item_"],[class*="itemCard"],[class*="bazaarItem"],.items-list > li') || buy.closest(bazaarCards);
     if (!row || row.querySelector('[class*="isBlockedForBuying_"]')) return;
     const prices = listingPrices(row, market ? priceSelector : bazaarPrices);
     const input = quantityInput(row);
-    if (!input || prices.length !== 1) return;
+    if (!input || prices.length !== 1) {
+      purchaseStatus = !input ? 'Waiting for a visible quantity field.' : 'Could not identify a single listing price.';
+      return;
+    }
     const price = prices[0], selected = url.match(/[?&#/]itemID=(\d+)(?:[&#/]|$)/i)?.[1];
     const identify = () => market ? listingId(price, selected) : bazaarItemId(row);
     const readPrice = () => market ? unitPrice(price) : bazaarUnitPrice(price);
-    const id = identify(), unit = readPrice(), qty = wholeNumber(input.value), stock = listedStock(row, input);
+    const amount = () => wholeNumber(input.value || input.dataset.money);
+    const id = identify(), unit = readPrice(), qty = amount(), stock = listedStock(row, input);
     const total = unit * qty, under = () => mode === 'all' || unit < prefs.targets[id];
     if (!itemId(id) || !positive(unit) || !positive(qty) || !positive(total) || !positive(stock) ||
-        qty > stock || total > walletMoney() || !under()) return;
+        qty > stock || total > walletMoney() || !under()) {
+      purchaseStatus = !under() ? 'Listing is outside your buy ceiling.' : 'Check the quantity, item, price and available stock.';
+      return;
+    }
+    purchaseStatus = 'No matching confirmation appeared for this listing.';
+    const product = (row.querySelector('img[alt], [class*="itemName"]')?.alt ||
+      catalogueData.items?.find(i => String(i.id) === String(id))?.name || '').trim().toLowerCase();
     const identity = () => [row.dataset.id, row.dataset.listingId, row.dataset.userId,
       row.querySelector('a[href*="profiles.php"]')?.href, row.querySelector('[class*="userInfoBox"]')?.textContent].join('|');
     const seller = identity(), started = performance.now();
-    const dialogs = 'dialog,[role="dialog"],[aria-modal="true"],[class*="confirmDialog"],[class*="confirmationModal"]';
+    const dialogs = 'dialog,[role="dialog"],[aria-modal="true"],[class*="confirmDialog"],[class*="confirmationModal"],[class*="confirmWrapper_"],[class*="confirmation_"],[class*="confirmPurchase_"]';
     const existing = new Set([...document.querySelectorAll(dialogs)].filter(usableBuy));
     const candidates = root => [...root.querySelectorAll(buyControls)].filter(b => usableBuy(b) &&
-      (/^(yes|confirm|confirm purchase|yes,? buy|yes,? buy now)$/i.test(controlText(b)) || (!controlText(b) && b.matches('[class*="confirmButton_"]'))));
+      (/^(yes|confirm|confirm purchase|yes,? buy|yes,? buy now)$/i.test(controlText(b)) ||
+       (b.matches('[class*="confirmButton_"]') && /^(?:yes\b|confirm\b|$)/i.test(controlText(b)))));
     if (candidates(row).length) return;
     function finish() {
       if (sequence !== buySequence || mode !== settings.oneClick || document.hidden || location.href !== url ||
-          performance.now() - started > 1000 || !row.isConnected || !row.contains(price) ||
-          identify() !== id || identity() !== seller || readPrice() !== unit || wholeNumber(input.value) !== qty ||
-          listedStock(row, input) !== stock || !under() || total > walletMoney()) return;
+          performance.now() - started > 1200 || !row.isConnected || identity() !== seller || !under() || total > walletMoney()) return;
       const currentInput = quantityInput(row);
-      if (currentInput && currentInput !== input) return;
+      const replaced = !row.contains(input) || !row.contains(price);
+      if ((currentInput && currentInput !== input) || (row.contains(input) && amount() !== qty) ||
+          (row.contains(price) && (identify() !== id || readPrice() !== unit)) ||
+          (positive(listedStock(row, input)) && listedStock(row, input) !== stock)) {
+        purchaseStatus = 'The listing changed after Buy. Check it manually.';
+        return;
+      }
       const matches = new Set(candidates(row));
       for (const dialog of document.querySelectorAll(dialogs)) {
         if (!existing.has(dialog) && usableBuy(dialog)) for (const b of candidates(dialog)) matches.add(b);
       }
       if (!matches.size) { requestAnimationFrame(finish); return; }
+      purchaseStatus = 'Confirmation details did not match this listing. Check them manually.';
       if (matches.size !== 1) return;
       const [yes] = matches;
       if (yes === buy) return;
       const outside = !row.contains(yes);
-      const group = yes.closest(dialogs) || yes.parentElement.closest('[class*="confirm" i]') || yes.parentElement;
+      const group = yes.closest(dialogs) || yes.parentElement.closest('[class*="confirm" i]') ||
+        yes.parentElement.closest('[class*="buyActions"],[class*="buyMenu"]') || yes.parentElement;
       if (existing.has(group) || (!outside && !row.contains(group))) return;
       const paired = [...group.querySelectorAll(buyControls)].some(b => usableBuy(b) && /^(no|cancel)$/i.test(controlText(b)));
       if (!paired && !yes.matches('[class*="confirmButton_"],.confirm')) return;
@@ -1907,11 +1946,14 @@
       const count = text.match(/(?:buy|purchase|qty:?|buying)\s*([\d,]+)\b/i) || text.match(/\b([\d,]+)\s*[x×]/i);
       if (amounts.some(n => n !== total) || (count && wholeNumber(count[1]) !== qty)) return;
       // A detached prompt needs explicit matching purchase details, never just a generic Yes.
-      if (outside || !row.contains(input)) {
+      if (outside || replaced) {
         if (!paired || !amounts.length || !count || !/\b(buy|buying|purchase)\b/i.test(text)) return;
         const promptId = rowId(group);
         if (promptId === false || (promptId && String(promptId) !== String(id))) return;
-        if (outside && !promptId && !(group.id && buy.getAttribute('aria-controls') === group.id)) return;
+        const promptName = text.replace(/\s+/g, ' ').match(/\b(?:buy|buying|purchase)\s*[\d,]+\s*(?:[x×]\s+)?(.+?)\s+for\s+\$/i)?.[1]?.trim().toLowerCase();
+        if (product && promptName && promptName !== product) return;
+        const named = product && names.get(product) === Number(id) && promptName === product;
+        if (outside && !promptId && !named && !(group.id && buy.getAttribute('aria-controls') === group.id)) return;
       }
       ++buySequence;
       lastPurchase = performance.now();
@@ -1921,9 +1963,20 @@
       };
       yes.addEventListener('click', suppressRepeat, true);
       setTimeout(() => yes.removeEventListener('click', suppressRepeat, true), 750);
+      purchaseStatus = 'Sent once through Torn. Check the listing for the result.';
       yes.click();
     }
-    requestAnimationFrame(finish);
+    // Run as the original Buy click bubbles out of Torn, before the next paint.
+    // If Torn stopped propagation or rendered later, the frame callback shares the same one-use token.
+    let ran = false;
+    const afterBuy = e => {
+      if (e !== event || ran) return;
+      ran = true;
+      window.removeEventListener('click', afterBuy);
+      finish();
+    };
+    window.addEventListener('click', afterBuy);
+    requestAnimationFrame(() => afterBuy(event));
   }
   function oneClickControls(note) {
     const modes = [['off', 'Off (default)'], ['ceiling', 'Price ceiling items only'], ['all', 'All listings']];
@@ -1932,6 +1985,7 @@
         el('input', { type: 'radio', name: 'one-click', value, checked: settings.oneClick === value, 'data-ttt-one-click': value,
           onchange: () => { settings.oneClick = value; saveSettings(); scheduleRender(); } }), label)),
       note('This device only, never synced. Even when on, a purchase still needs your own click on one visible listing, and Hub never retries or buys in the background.')];
+    if (purchaseStatus) nodes.push(note('Last Buy on this page — ' + purchaseStatus));
     nodes.push(note('On Item Market and Bazaar, clicking Buy can immediately spend your money. Ceiling mode requires a price strictly below your limit. Unrecognised or changed listings keep normal confirmation.'));
     return nodes;
   }
@@ -3079,6 +3133,7 @@
     document.addEventListener('pointerdown', (event) => { if (panelTab && !event.composedPath().includes(host)) closePanel(); }, true);
     onRemoteChange(SETTINGS_KEY, () => {
       settings = loadSettings();
+      scheduleScan();
       for (const id of scripts.keys()) send('ttt-hub:registered', { id, ownButton: ownButton(id) });
       scheduleRender();
     });
