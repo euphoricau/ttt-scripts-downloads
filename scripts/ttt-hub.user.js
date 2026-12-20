@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.13.5
+// @version      0.13.6
 // @description  TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -43,7 +43,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.13.5';
+  const VERSION = '0.13.6';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -121,8 +121,14 @@
       autoConnect: saved.autoConnect !== false,
       // Device-local purchase assist, off unless the player turns it on here. Never synced.
       autoQty: saved.autoQty === true,
-      // 1-Click Buy (No Confirmation): 'off' (default), 'ceiling' (price ceiling items only) or 'all'. Device-local.
-      oneClick: ['off', 'ceiling', 'all'].includes(saved.oneClick) ? saved.oneClick : 'off',
+      // 1-Click Buy (No Confirmation): 'off' (default), 'eligible' (buy ceiling plus any resale source opted into below)
+      // or 'all'. 0.13.5 called the restricted mode 'ceiling'; it becomes 'eligible' with both resale sources still off,
+      // so nothing that wasn't eligible before becomes eligible. Device-local.
+      oneClick: saved.oneClick === 'ceiling' ? 'eligible' : ['off', 'eligible', 'all'].includes(saved.oneClick) ? saved.oneClick : 'off',
+      // Quick buy resale sources (Auto Populate QTY and the Eligible mode): profitable Torn NPC and overseas Export
+      // deals. Each is off unless the player turns it on here. Device-local, never synced.
+      resaleNpc: saved.resaleNpc === true,
+      resaleExport: saved.resaleExport === true,
     };
   }
   let settings = loadSettings();
@@ -368,27 +374,40 @@
   const pdaAccess = /^[a-zA-Z0-9]{16}$/.test(pdaKey);
   const hasPayouts = () => catalogueData.items?.some(hasQuotes);
   let loadingPrices = false, priceMessage = '', retryAt = 0;
+  // Torn's API v2 torn/items: value.shops[] = { shop, country, buy_price, sell_price }. Country is matched without
+  // regard to case or spaces and a price may arrive as a number or a numeric string, as the Dashboard reads them.
+  // The shop paying the most is kept with its quote; on a tie the first listed shop keeps it.
+  const quote = value => {
+    const n = typeof value === 'string' && /^\s*\$?\s*(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*$/.test(value) ? Number(value.replace(/[$,\s]/g, '')) : value;
+    return typeof n === 'number' && Number.isFinite(n) && n >= 1 ? (Number.isSafeInteger(Math.floor(n)) ? Math.floor(n) : 0) : 0;
+  };
+  const CATALOGUE_VERSION = 2; // 2: shop identity kept (sellShop, exportShop). Older caches refresh once a key allows.
   function shopItems(items) {
     if (!Array.isArray(items)) return [];
     const result = [];
     for (const item of items) {
       if (!itemId(item?.id) || typeof item.name !== 'string') continue;
       const value = item.value || {};
-      let sell = 0, exportSell = 0, exportCountry = '';
+      let sell = 0, sellShop = '', exportSell = 0, exportCountry = '', exportShop = '';
       if (Array.isArray(value.shops)) {
         for (const shop of value.shops) {
-          if (!positive(shop?.sell_price)) continue;
-          if (shop.country === 'Torn') sell = Math.max(sell, shop.sell_price);
-          else if (shop.sell_price > exportSell) {
-            const country = countriesByName.get(String(shop.country).trim().toLowerCase());
+          const price = quote(shop?.sell_price);
+          if (!price) continue;
+          const where = String(shop.country ?? '').trim().toLowerCase();
+          const label = cleanText(shop.shop, 60);
+          if (where === 'torn') {
+            if (price > sell) { sell = price; sellShop = label; }
+          } else if (price > exportSell) {
+            const country = countriesByName.get(where);
             if (!country) continue;
-            exportSell = shop.sell_price;
+            exportSell = price;
             exportCountry = country;
+            exportShop = label;
           }
         }
-      } else if (positive(value.sell_price)) sell = value.sell_price;
-      result.push({ id: Number(item.id), name: cleanText(item.name, 100), sell, exportSell, exportCountry,
-        ...(positive(value.market_price) ? {marketValue:value.market_price} : {}) });
+      } else sell = quote(value.sell_price);
+      result.push({ id: Number(item.id), name: cleanText(item.name, 100), sell, sellShop, exportSell, exportCountry, exportShop,
+        ...(quote(value.market_price) ? {marketValue:quote(value.market_price)} : {}) });
     }
     return result;
   }
@@ -406,11 +425,22 @@
   const priceKey = () => (pdaAccess ? pdaKey : trackingOn() ? trackingKey() : '');
   async function refreshPrices(force = false) {
     const key = priceKey();
+    const cached = () => hasPayouts() ? ` Using shop prices from ${new Date(catalogueData.updatedAt).toLocaleString()}.` : ' No shop prices on this device yet.';
+    if (!tornKey(key)) {
+      diagnose('quotes', (IS_PDA ? 'No Torn key from PDA for shop prices. Set it in PDA and reload.' : 'No Torn key for shop prices on this device. Add one in Settings › General.') + cached());
+      return;
+    }
     // Auto Connect off: no Torn request until the player starts tracking or asks for prices on this page.
-    if (!force && !trackingActive) return;
-    if (!tornKey(key) || loadingPrices || Date.now() < retryAt) return;
-    if (!force && catalogueData.items?.[0]?.exportSell !== undefined && hasPayouts() &&
-        (!prefs.pricing || catalogueData.items.some(i=>i.marketValue)) && Date.now() - catalogueData.updatedAt < 86400000) return;
+    if (!force && !trackingActive) {
+      if (!settings.autoConnect) diagnose('quotes', 'Auto Connect is off, so shop prices load only when you choose Refresh shop prices.' + cached());
+      return;
+    }
+    if (loadingPrices || Date.now() < retryAt) return;
+    if (!force && catalogueData.v === CATALOGUE_VERSION && hasPayouts() &&
+        (!prefs.pricing || catalogueData.items.some(i=>i.marketValue)) && Date.now() - catalogueData.updatedAt < 86400000) {
+      diagnose('quotes', 'Up to date.' + cached());
+      return;
+    }
     loadingPrices = true;
     retryAt = Date.now() + 60000;
     try {
@@ -419,11 +449,13 @@
       if (key !== priceKey()) return;
       const items = shopItems(data?.items);
       if (!items.some(hasQuotes)) throw new Error();
-      const next = { source: 'torn', updatedAt: Date.now(), items };
+      diagnose('quotes', `Loaded ${items.filter(i => i.sell > 0).length} NPC and ${items.filter(validExport).length} Export quotes from Torn.`);
+      const next = { source: 'torn', v: CATALOGUE_VERSION, updatedAt: Date.now(), items };
       save(ITEMS, next);
       useCatalog(next);
     } catch {
       priceMessage = 'Could not load Torn shop prices. Check your Torn key and retry in a minute.';
+      diagnose('quotes', 'Torn returned no usable shop prices. Check the key and its access level, then retry in a minute.' + cached());
     } finally {
       loadingPrices = false;
       scheduleRender();
@@ -938,6 +970,40 @@
   const COMPANION_PRICE = '.bazaar-listing-card .bazaar-card-price';
   const priceSelector = COMPANION_PRICE + ', [data-unit-price], .price, [class*="priceAndTotal"] > span:first-of-type, [class*="itemPrice___"], [class*="priceValue"], [class*="price___"], [class*="priceMobile___"], [class*="priceContainer"], [class*="unitPrice"]';
   const money = n => '$' + n.toLocaleString('en-US');
+  const countOf = (n, word) => `${n.toLocaleString('en-US')} ${word}${n === 1 ? '' : 's'}`;
+  // ---- Device-local diagnostics ----
+  // The latest outcome of listing detection, shop quote loading, quantity selection and Buy confirmation, so a
+  // failure on a real page can be reported. Fixed wording and counts only: no keys, tokens, player details or page text.
+  const DIAG = 'ttt.hub.diag.v1';
+  const DIAG_AREAS = [['listings', 'Listings'], ['quotes', 'Shop prices'], ['quantity', 'Auto Populate QTY'], ['confirm', '1-Click Buy']];
+  let diagnostics = load(DIAG, {}) || {};
+  function diagnose(area, text) {
+    text = cleanText(text, 200);
+    if (diagnostics[area]?.text === text) return;
+    diagnostics = { ...diagnostics, [area]: { at: Date.now(), text } };
+    save(DIAG, diagnostics);
+  }
+  // Quick buy only trusts Torn shop quotes read within the last 24 hours. Highlights keep using an older copy.
+  const QUOTE_MAX_AGE = 86400000;
+  const freshQuotes = () => catalogueData.source === 'torn' && Number.isFinite(catalogueData.updatedAt) &&
+    Date.now() - catalogueData.updatedAt < QUOTE_MAX_AGE && catalogueData.updatedAt <= Date.now() + 60000;
+  // The single best resale for one unit: the larger gain strictly above the listing price, Torn's own shops on a tie.
+  function bestResale(item, unit, npc = true, abroad = true) {
+    if (!item || !positive(unit)) return null;
+    const torn = npc && positive(item.sell) && item.sell > unit ? item.sell - unit : 0;
+    const away = abroad && validExport(item) && item.exportSell > unit ? item.exportSell - unit : 0;
+    if (!torn && !away) return null;
+    return torn >= away ? { where: 'Torn', shop: item.sellShop || '', gain: torn } : { where: item.exportCountry, shop: item.exportShop || '', gain: away };
+  }
+  // Quick buy eligibility (Auto Populate QTY and the Eligible deals mode): strictly below the buy ceiling, or a
+  // profitable resale from a source the player opted into on this device, with fresh quotes. Highlights don't matter.
+  const resaleAssist = () => (settings.resaleNpc || settings.resaleExport) && (settings.autoQty || settings.oneClick === 'eligible');
+  function assistable(id, unit) {
+    if (!positive(unit) || !itemId(id)) return false;
+    if (unit < prefs.targets[id]) return true;
+    if (!(settings.resaleNpc || settings.resaleExport) || !freshQuotes()) return false;
+    return Boolean(bestResale(prices.get(Number(id)), unit, settings.resaleNpc, settings.resaleExport));
+  }
   function deal(id, unit) {
     if (!positive(unit) || !itemId(id)) return '';
     const item = prices.get(Number(id));
@@ -984,7 +1050,23 @@
       if (id !== null) return id;
       seller ||= row.matches('[class*="sellerRow"]');
     }
-    return seller && selected;
+    if (!seller) return null;
+    return selected || expandedItem(node);
+  }
+  // Desktop category view: the seller list opens under the item tile the player expanded, and the URL has no
+  // itemID. Use that tile only when exactly one expanded tile with one item sits beside the list.
+  function expandedItem(node) {
+    const open = '[aria-expanded="true"],[class*="expanded"],[class*="active___"],[class*="selected___"]';
+    for (let box = node.parentElement, depth = 0; box && box !== document.body && depth < 8; box = box.parentElement, depth++) {
+      const tiles = [...box.querySelectorAll(open)].filter(n => !n.contains(node) && !node.contains(n) &&
+        n.querySelector('img[src*="/items/"],img[data-src*="/items/"],img[srcset*="/items/"]'));
+      if (!tiles.length) continue;
+      const ids = new Set(tiles.map(rowId));
+      if (ids.size !== 1) return null;
+      const [id] = ids;
+      return itemId(id) ? id : null;
+    }
+    return null;
   }
   function unitPrice(node) {
     const raw = node.getAttribute('data-unit-price') || node.textContent.trim().replace(/^price\s*:?\s*/i, '').replace(/\s*(?:each|per item)$/i, '');
@@ -1108,17 +1190,26 @@
     const live = new Set();
     if (settings.autoQty) {
       const money = walletMoney();
-      for (const { container, unit, ceiling } of hits) {
-        if (!container || !positive(unit) || !positive(ceiling) || !(unit < ceiling)) continue;
-        const input = quantityInput(container);
-        if (!input || !untouched(input)) continue;
+      let filled = 0;
+      const skipped = { 'no visible quantity field': 0, 'quantity typed by you': 0, 'stock unknown': 0, 'money unknown': 0, 'cannot afford one': 0 };
+      for (const { container, unit } of hits) {
+        if (!positive(unit)) continue;
+        const input = container && quantityInput(container);
+        if (!input) { skipped['no visible quantity field']++; continue; }
+        if (!untouched(input)) { skipped['quantity typed by you']++; continue; }
         const stock = listedStock(container, input);
-        if (!positive(stock) || !Number.isSafeInteger(money)) continue;
+        if (!positive(stock)) { skipped['stock unknown']++; continue; }
+        if (!Number.isSafeInteger(money)) { skipped['money unknown']++; continue; }
         const qty = Math.min(stock, Math.floor(money / unit));
-        if (!positive(qty)) continue;
+        if (!positive(qty)) { skipped['cannot afford one']++; continue; }
         live.add(input);
+        filled++;
         if (input.value !== String(qty)) setValue(input, qty);
         filledQty.set(input, String(qty));
+      }
+      if (hits.length) {
+        const why = Object.entries(skipped).filter(([, n]) => n).map(([reason, n]) => `${n} ${reason}`).join(', ');
+        diagnose('quantity', `Filled ${countOf(filled, 'listing')} of ${hits.length} eligible${why ? ' · skipped: ' + why : ''}`);
       }
     }
     // A fill that no longer applies (price rose, ceiling changed, setting off) goes back to Torn's own value.
@@ -1128,13 +1219,73 @@
       filledQty.delete(input);
     }
   }
+  // ---- Best resale badge ----
+  // A small corner flag (overseas Export) or Torn City shop icon on a profitable listing. Inline SVG, so no image
+  // request, page CSP or emoji font is involved (flag emoji don't render on Windows). It holds no text, so price,
+  // stock and item parsing never see it, and pointer-events:none lets every tap and click reach Torn.
+  const UNION = (w, h) => `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><rect width="${w}" height="${h}" fill="#012169"/>` +
+    `<path d="M0 0L${w} ${h}M${w} 0L0 ${h}" stroke="#fff" stroke-width="${h / 5}"/><path d="M0 0L${w} ${h}M${w} 0L0 ${h}" stroke="#C8102E" stroke-width="${h / 15}"/>` +
+    `<path d="M${w / 2} 0V${h}M0 ${h / 2}H${w}" stroke="#fff" stroke-width="${h / 3}"/><path d="M${w / 2} 0V${h}M0 ${h / 2}H${w}" stroke="#C8102E" stroke-width="${h / 5}"/></svg>`;
+  const BADGES = {
+    Torn: '<rect width="18" height="12" rx="2" fill="#0B6B4F"/><path d="M3.5 4.5h11l-1.2-2.3H4.7z" fill="#ACFFDA"/><rect x="4.5" y="5.2" width="9" height="5" fill="#ACFFDA"/><rect x="8" y="7" width="2" height="3.2" fill="#0B6B4F"/>',
+    Mexico: '<rect width="6" height="12" fill="#006847"/><rect x="6" width="6" height="12" fill="#fff"/><rect x="12" width="6" height="12" fill="#CE1126"/><circle cx="9" cy="6" r="1.6" fill="#8C5A2B"/>',
+    Hawaii: [0, 1, 2, 3, 4, 5, 6, 7].map(i => `<rect y="${i * 1.5}" width="18" height="1.5" fill="${['#fff', '#C8102E', '#012169'][i % 3]}"/>`).join('') + UNION(9, 6),
+    'South Africa': '<rect width="18" height="12" fill="#fff"/><rect width="18" height="4" fill="#E03C31"/><rect y="8" width="18" height="4" fill="#001489"/>' +
+      '<path d="M0 1L6.5 6L0 11M6.5 6H18" stroke="#fff" stroke-width="4" fill="none"/><path d="M0 1L6.5 6L0 11M6.5 6H18" stroke="#007749" stroke-width="2.4" fill="none"/>' +
+      '<path d="M0 2.6L5 6L0 9.4z" fill="#FFB81C"/><path d="M0 3.6L3.6 6L0 8.4z" fill="#000"/>',
+    Japan: '<rect width="18" height="12" fill="#fff"/><circle cx="9" cy="6" r="3.6" fill="#BC002D"/>',
+    China: '<rect width="18" height="12" fill="#DE2910"/><path d="M3.6 1.2l.9 2.7h2.8l-2.3 1.7.9 2.7-2.3-1.7-2.3 1.7.9-2.7-2.3-1.7h2.8z" fill="#FFDE00"/>',
+    Argentina: '<rect width="18" height="12" fill="#74ACDF"/><rect y="4" width="18" height="4" fill="#fff"/><circle cx="9" cy="6" r="1.3" fill="#F6B40E"/>',
+    Switzerland: '<rect width="18" height="12" fill="#DA291C"/><path d="M7.5 2.5h3v2h2v3h-2v2h-3v-2h-2v-3h2z" fill="#fff"/>',
+    Canada: '<rect width="18" height="12" fill="#fff"/><rect width="4.5" height="12" fill="#D80621"/><rect x="13.5" width="4.5" height="12" fill="#D80621"/>' +
+      '<path d="M9 2.2l.8 1.6 1-.4-.4 2.4 1.2-1 .4.9 1-.2-.4 1.3.6.4-2.1 1.5.2.8-2-.3V10h-.6V9.2l-2 .3.2-.8-2.1-1.5.6-.4-.4-1.3 1 .2.4-.9 1.2 1-.4-2.4 1 .4z" fill="#D80621"/>',
+    'United Kingdom': UNION(18, 12),
+    UAE: '<rect width="18" height="4" fill="#00732F"/><rect y="4" width="18" height="4" fill="#fff"/><rect y="8" width="18" height="4" fill="#000"/><rect width="4.5" height="12" fill="#FF0000"/>',
+    'Cayman Islands': '<rect width="18" height="12" fill="#012169"/>' + UNION(9, 6) + '<circle cx="13.5" cy="6" r="2.2" fill="#fff"/><circle cx="13.5" cy="6" r="1.3" fill="#C8102E"/>',
+  };
+  const badgeArt = new Map();
+  function badgeSvg(where) {
+    if (!badgeArt.has(where)) {
+      const doc = new DOMParser().parseFromString(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 12" width="18" height="12" aria-hidden="true" focusable="false">${BADGES[where] || BADGES.Torn}</svg>`, 'image/svg+xml');
+      badgeArt.set(where, doc.documentElement);
+    }
+    return document.importNode(badgeArt.get(where), true);
+  }
+  const liveBadges = new Map(); // listing host -> badge
+  function placeBadge(host, best) {
+    const label = `Best resale: ${best.where === 'Torn' ? (best.shop ? 'Torn City, ' + best.shop : 'Torn City shop') : best.where + (best.shop ? ', ' + best.shop : '')}, +${money(best.gain)} each`;
+    let badge = liveBadges.get(host);
+    if (!badge || badge.parentElement !== host) {
+      badge?.remove();
+      badge = document.createElement('span');
+      badge.setAttribute('data-ttt-resale-badge', '');
+      badge.setAttribute('role', 'img');
+      host.setAttribute('data-ttt-resale-host', '');
+      host.append(badge);
+      liveBadges.set(host, badge);
+    }
+    if (badge.dataset.tttResale !== best.where) { badge.dataset.tttResale = best.where; badge.replaceChildren(badgeSvg(best.where)); }
+    if (badge.getAttribute('aria-label') !== label) badge.setAttribute('aria-label', label);
+  }
+  function placeBadges(wanted) {
+    for (const [host, badge] of liveBadges) {
+      if (wanted.has(host)) continue;
+      badge.remove();
+      host.removeAttribute('data-ttt-resale-host');
+      liveBadges.delete(host);
+    }
+    for (const [host, best] of wanted) placeBadge(host, best);
+  }
   function scan() {
     scanTimer = null;
     const market = /[?&]sid=itemmarket(?:&|$)/i.test(location.search) && !/view=(?:add|sell|manage)/i.test(location.hash);
     const bazaar = (location.pathname === '/bazaar.php' || /[?&]sid=bazaar(?:&|$)/i.test(location.search)) && !/add|manage|edit/i.test(location.hash);
-    if (((market || bazaar) && prefs.npc) || (listingVenue() && Object.values(prefs.pricing || {}).some(r=>r[listingVenue()]?.mv))) refreshPrices();
-    const found = new Set(), cards = new Set(), hits = [];
-    if ((market || bazaar) && (Object.keys(prefs.targets).length || (prefs.npc && prices.size))) {
+    const assist = resaleAssist();
+    if (((market || bazaar) && (prefs.npc || assist)) || (listingVenue() && Object.values(prefs.pricing || {}).some(r=>r[listingVenue()]?.mv))) refreshPrices();
+    const found = new Set(), cards = new Set(), hits = [], badges = new Map();
+    let checked = 0, unmatched = 0, flagged = 0;
+    const active = (market || bazaar) && (Object.keys(prefs.targets).length || prefs.npc || assist);
+    if (active) {
       observer.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true,
         attributeFilter: ['src', 'data-src', 'srcset', 'aria-controls', 'alt', 'data-item', 'data-item-id', 'data-itemid', 'data-unit-price', 'data-money', 'data-available', 'max', 'disabled', 'hidden', 'aria-expanded', 'aria-hidden'] });
       const selected = location.href.match(/[?&#/]itemID=(\d+)(?:[&#/]|$)/i)?.[1];
@@ -1143,12 +1294,22 @@
         if (node.matches('input') || node.querySelector('input,' + selector)) continue;
         const card = bazaar && bazaarCard(node);
         if (card && card.querySelector('[class*="isBlockedForBuying_"]')) continue;
-        const id = card ? bazaarItemId(card) : listingId(node, market && selected);
-        if (!id) continue;
         const unit = bazaar || node.matches(COMPANION_PRICE) ? bazaarUnitPrice(node) : unitPrice(node);
+        if (!positive(unit)) continue;
+        const id = card ? bazaarItemId(card) : listingId(node, market && selected);
+        const shown = node.getClientRects().length > 0;
+        if (!id) { if (shown) unmatched++; continue; }
+        if (shown) checked++;
         const label = deal(id, unit);
+        const eligible = assistable(id, unit);
+        if ((label || eligible) && shown) flagged++;
+        if (eligible) hits.push({ container: listingBox(card || node, selector), unit });
+        const best = prefs.npc && bestResale(prices.get(Number(id)), unit);
+        if (best) {
+          const host = card || node.closest('.bazaar-listing-card') || node.closest(sellerRowSelector) || node.closest(rows) || node.parentElement;
+          if (host && !badges.has(host)) badges.set(host, best);
+        }
         if (!label) continue;
-        if (unit < prefs.targets[id]) hits.push({ container: listingBox(card || node, selector), unit, ceiling: prefs.targets[id] });
         if (card) {
           cards.add(card);
           if (card.dataset.tttBazaarDeal !== label) card.dataset.tttBazaarDeal = label;
@@ -1157,7 +1318,19 @@
         if (node.dataset.tttDeal !== label) node.dataset.tttDeal = label;
       }
     } else observer.disconnect();
+    if (market || bazaar) {
+      let text;
+      if (!active) text = 'Nothing to look for: deal highlights, buy ceilings and resale quick buy are all off.';
+      else if (!checked && !unmatched) text = 'No listing prices found on this page yet.';
+      else if (!prices.size && (prefs.npc || assist)) text = `${countOf(checked, 'listing')} checked · no shop prices loaded, so NPC and Export deals can't be found` +
+        (flagged ? ` · ${flagged} under a buy ceiling` : '');
+      else text = `${countOf(checked, 'listing')} checked · ${flagged ? flagged + ' with deals' : 'none profitable'}`;
+      if (active && unmatched) text += ` · ${countOf(unmatched, 'price')} not matched to one item`;
+      if (active && assist && prices.size && !freshQuotes()) text += ' · shop prices are over 24 hours old, so resale quick buy is paused';
+      diagnose('listings', text);
+    }
     populateQuantities(hits);
+    placeBadges(badges);
     for (const old of markedCards) if (!cards.has(old)) delete old.dataset.tttBazaarDeal;
     markedCards.clear();
     for (const card of cards) markedCards.add(card);
@@ -1176,7 +1349,11 @@
       '[data-ttt-deal]{background:#31204c!important;color:#f1ddff!important;outline:2px solid #bb89ff;border-radius:4px}' +
       '[data-ttt-deal^="NPC"]{background:#09382b!important;color:#acffda!important;outline-color:#39d899}' +
       '[data-ttt-deal^="Export"]{background:#102f52!important;color:#d4ecff!important;outline-color:#62bdff}' +
-      '[data-ttt-deal]::after{content:attr(data-ttt-deal);display:block;font:600 11px/1.3 system-ui;white-space:normal;pointer-events:none}'
+      '[data-ttt-deal]::after{content:attr(data-ttt-deal);display:block;font:600 11px/1.3 system-ui;white-space:normal;pointer-events:none}' +
+      ':where([data-ttt-resale-host]){position:relative}' +
+      '[data-ttt-resale-badge]{position:absolute!important;top:2px!important;right:2px!important;left:auto!important;bottom:auto!important;width:18px!important;height:12px!important;' +
+      'margin:0!important;padding:0!important;display:block!important;line-height:0!important;pointer-events:none!important;z-index:3;border-radius:2px;overflow:hidden;box-shadow:0 0 0 1px #0009}' +
+      '[data-ttt-resale-badge] svg{display:block;width:18px;height:12px}'
     }));
     observer = new MutationObserver(scheduleScan);
     document.addEventListener('click', manualBuy, true);
@@ -1193,7 +1370,7 @@
     };
     for (const type of ['click','focusin','pointerover','transitionend','animationend']) document.addEventListener(type, onReveal, true);
     const visibilityObserver = new MutationObserver(records => {
-      if (settings.autoQty && records.some(r => r.target.closest?.('#bazaarRoot') &&
+      if (settings.autoQty && records.some(r => r.target.closest?.('#bazaarRoot,' + sellerRowSelector + ',' + bazaarCards) &&
           (r.target.matches('input') || r.target.querySelector('input')))) scheduleScan();
     });
     visibilityObserver.observe(document.body, { subtree:true, attributes:true, attributeFilter:['class','style'] });
@@ -1865,6 +2042,7 @@
   const buyControls = 'button, [role="button"], input[type="button"], input[type="submit"], a.buy-link, a[class*="confirmButton_"], a[class*="cancelButton_"]';
   const controlText = b => ((b.matches('input') ? b.value : b.textContent.trim()) || b.getAttribute('aria-label') || b.title || '').trim();
   let purchaseStatus = '';
+  const buyStatus = text => { purchaseStatus = text; diagnose('confirm', text); };
   const usableBuy = b => b.isConnected && b.getClientRects().length && !b.matches(':disabled,[aria-disabled="true"]')
     && !b.closest('[hidden],[inert],[aria-hidden="true"]') && getComputedStyle(b).visibility === 'visible';
   let buySequence = 0, lastPurchase = -Infinity;
@@ -1882,14 +2060,14 @@
     const bazaar = location.pathname === '/bazaar.php' || /[?&]sid=bazaar(?:&|$)/i.test(location.search);
     if (!(market || bazaar) || /view=(?:add|sell|manage|edit)/i.test(location.hash) ||
         (bazaar && /add|manage|edit/i.test(location.hash))) return;
-    purchaseStatus = 'Could not match Buy to a single listing.';
+    buyStatus('Could not match Buy to a single listing.');
     const row = market ? buy.closest(sellerRowSelector) :
       buy.closest('[class^="item_"],[class*=" item_"],[class*="itemCard"],[class*="bazaarItem"],.items-list > li') || buy.closest(bazaarCards);
     if (!row || row.querySelector('[class*="isBlockedForBuying_"]')) return;
     const prices = listingPrices(row, market ? priceSelector : bazaarPrices);
     const input = quantityInput(row);
     if (!input || prices.length !== 1) {
-      purchaseStatus = !input ? 'Waiting for a visible quantity field.' : 'Could not identify a single listing price.';
+      buyStatus(!input ? 'Waiting for a visible quantity field.' : 'Could not identify a single listing price.');
       return;
     }
     const price = prices[0], selected = url.match(/[?&#/]itemID=(\d+)(?:[&#/]|$)/i)?.[1];
@@ -1897,13 +2075,13 @@
     const readPrice = () => market ? unitPrice(price) : bazaarUnitPrice(price);
     const amount = () => wholeNumber(input.value || input.dataset.money);
     const id = identify(), unit = readPrice(), qty = amount(), stock = listedStock(row, input);
-    const total = unit * qty, under = () => mode === 'all' || unit < prefs.targets[id];
+    const total = unit * qty, under = () => mode === 'all' || assistable(id, unit);
     if (!itemId(id) || !positive(unit) || !positive(qty) || !positive(total) || !positive(stock) ||
-        qty > stock || total > walletMoney() || !under()) {
-      purchaseStatus = !under() ? 'Listing is outside your buy ceiling.' : 'Check the quantity, item, price and available stock.';
+        qty > stock || !(total <= walletMoney()) || !under()) {
+      buyStatus(!under() ? 'Listing is not eligible: not below your buy ceiling and no opted-in resale deal with fresh quotes.' : 'Check the quantity, item, price, available stock and your money.');
       return;
     }
-    purchaseStatus = 'No matching confirmation appeared for this listing.';
+    buyStatus('No matching confirmation appeared for this listing.');
     const product = (row.querySelector('img[alt], [class*="itemName"]')?.alt ||
       catalogueData.items?.find(i => String(i.id) === String(id))?.name || '').trim().toLowerCase();
     const identity = () => [row.dataset.id, row.dataset.listingId, row.dataset.userId,
@@ -1917,13 +2095,13 @@
     if (candidates(row).length) return;
     function finish() {
       if (sequence !== buySequence || mode !== settings.oneClick || document.hidden || location.href !== url ||
-          performance.now() - started > 1200 || !row.isConnected || identity() !== seller || !under() || total > walletMoney()) return;
+          performance.now() - started > 2000 || !row.isConnected || identity() !== seller || !under() || !(total <= walletMoney())) return;
       const currentInput = quantityInput(row);
       const replaced = !row.contains(input) || !row.contains(price);
       if ((currentInput && currentInput !== input) || (row.contains(input) && amount() !== qty) ||
           (row.contains(price) && (identify() !== id || readPrice() !== unit)) ||
           (positive(listedStock(row, input)) && listedStock(row, input) !== stock)) {
-        purchaseStatus = 'The listing changed after Buy. Check it manually.';
+        buyStatus('The listing changed after Buy. Check it manually.');
         return;
       }
       const matches = new Set(candidates(row));
@@ -1931,7 +2109,7 @@
         if (!existing.has(dialog) && usableBuy(dialog)) for (const b of candidates(dialog)) matches.add(b);
       }
       if (!matches.size) { requestAnimationFrame(finish); return; }
-      purchaseStatus = 'Confirmation details did not match this listing. Check them manually.';
+      buyStatus('Confirmation details did not match this listing. Check them manually.');
       if (matches.size !== 1) return;
       const [yes] = matches;
       if (yes === buy) return;
@@ -1944,10 +2122,12 @@
       const text = group.innerText || '';
       const amounts = [...text.matchAll(/\$\s*([\d,]+(?:\.\d+)?)/g)].map(m => wholeNumber(m[1]));
       const count = text.match(/(?:buy|purchase|qty:?|buying)\s*([\d,]+)\b/i) || text.match(/\b([\d,]+)\s*[x×]/i);
-      if (amounts.some(n => n !== total) || (count && wholeNumber(count[1]) !== qty)) return;
+      // Torn can show the unit price beside the total ("for $4,000 ($800 each)"). Any other amount is a mismatch.
+      if ((amounts.length && !amounts.includes(total)) || amounts.some(n => n !== total && n !== unit) ||
+          (count && wholeNumber(count[1]) !== qty)) return;
       // A detached prompt needs explicit matching purchase details, never just a generic Yes.
       if (outside || replaced) {
-        if (!paired || !amounts.length || !count || !/\b(buy|buying|purchase)\b/i.test(text)) return;
+        if (!paired || !amounts.includes(total) || !count || !/\b(buy|buying|purchase)\b/i.test(text)) return;
         const promptId = rowId(group);
         if (promptId === false || (promptId && String(promptId) !== String(id))) return;
         const promptName = text.replace(/\s+/g, ' ').match(/\b(?:buy|buying|purchase)\s*[\d,]+\s*(?:[x×]\s+)?(.+?)\s+for\s+\$/i)?.[1]?.trim().toLowerCase();
@@ -1963,7 +2143,7 @@
       };
       yes.addEventListener('click', suppressRepeat, true);
       setTimeout(() => yes.removeEventListener('click', suppressRepeat, true), 750);
-      purchaseStatus = 'Sent once through Torn. Check the listing for the result.';
+      buyStatus('Sent once through Torn. Check the listing for the result.');
       yes.click();
     }
     // Run as the original Buy click bubbles out of Torn, before the next paint.
@@ -1979,14 +2159,14 @@
     requestAnimationFrame(() => afterBuy(event));
   }
   function oneClickControls(note) {
-    const modes = [['off', 'Off (default)'], ['ceiling', 'Price ceiling items only'], ['all', 'All listings']];
+    const modes = [['off', 'Off (default)'], ['eligible', 'Eligible deals only (buy ceiling and opted-in resale)'], ['all', 'All listings']];
     const nodes = [el('h3', { text: '1-Click Buy (No Confirmation)' }),
       ...modes.map(([value, label]) => el('label', { class: 'choice' },
         el('input', { type: 'radio', name: 'one-click', value, checked: settings.oneClick === value, 'data-ttt-one-click': value,
           onchange: () => { settings.oneClick = value; saveSettings(); scheduleRender(); } }), label)),
       note('This device only, never synced. Even when on, a purchase still needs your own click on one visible listing, and Hub never retries or buys in the background.')];
     if (purchaseStatus) nodes.push(note('Last Buy on this page — ' + purchaseStatus));
-    nodes.push(note('On Item Market and Bazaar, clicking Buy can immediately spend your money. Ceiling mode requires a price strictly below your limit. Unrecognised or changed listings keep normal confirmation.'));
+    nodes.push(note('On Item Market and Bazaar, clicking Buy can immediately spend your money. Eligible deals only requires a price strictly below your buy ceiling, or a resale deal you opted into below with fresh Torn shop quotes. Unrecognised or changed listings keep normal confirmation.'));
     return nodes;
   }
 
@@ -2006,11 +2186,15 @@
         priceMessage = ''; refreshPrices(true); scheduleRender();
       } }) : null,
       check(prefs.npc, 'Highlight NPC and Export deals', npc => updatePrefs({ npc })),
-      note('Green for Torn shops (NPC). Blue for the best overseas payout (Export). Purple for listings under your buy ceiling. Gains are per item before travel costs.'),
+      note('Green for Torn shops (NPC). Blue for the best overseas payout (Export). Purple for listings under your buy ceiling. A corner flag or Torn shop icon shows the best place to resell; Torn wins a tie. Gains are per item before travel costs.'),
       el('h3', { text: 'Buy ceilings' }),
       note(ceilings ? `${plural(ceilings, 'buy ceiling')} synced. Item Market and bazaar listings below a ceiling are flagged.` : 'No buy ceilings yet.'),
       check(settings.autoQty, 'Auto Populate QTY (this device)', value => { settings.autoQty = value; saveSettings(); scheduleScan(); }),
-      note('Off by default. On Item Market and bazaar buy pages, fills an untouched quantity for a listing strictly below your buy ceiling: the most you can afford, up to what is listed. It never buys, never changes a quantity you typed, makes no requests, and skips listings when the price, stock or your money can\'t be read.'),
+      note('Off by default. On Item Market and bazaar buy pages, fills an untouched quantity for an eligible listing (strictly below your buy ceiling, or a resale deal you opted into below): the most you can afford, up to what is listed. It never buys, never changes a quantity you typed, makes no requests, and skips listings when the price, stock or your money can\'t be read.'),
+      el('h3', { text: 'Quick buy resale deals' }),
+      check(settings.resaleNpc, 'Profitable Torn NPC shop deals (this device)', value => { settings.resaleNpc = value; saveSettings(); scheduleScan(); }),
+      check(settings.resaleExport, 'Profitable overseas Export deals (this device)', value => { settings.resaleExport = value; saveSettings(); scheduleScan(); }),
+      note('Both off by default, each on its own. When on, Auto Populate QTY and Eligible deals only also cover listings priced strictly below a Torn shop quote read within the last 24 hours. Missing or older quotes never count, whether or not deal highlights are shown. Gains are per item before travel costs.'),
       ...oneClickControls(note),
       el('h3', { text: 'Listing prices' }),
       note(rules ? `${plural(rules, 'item')} with synced listing prices. Hub fills empty prices on Item Market and Bazaar add pages, and TTT AutoFill applies them all at once. Review and submit the listing yourself.`
@@ -2026,6 +2210,16 @@
           el('div', { class: 'desc', text: `${new Date(e.at).toLocaleString()}${e.detail ? ' · ' + e.detail : ''}` }))));
     }
     nodes.push(note('Kept on this device only: the newest entries, without keys, tokens or your settings.'));
+    nodes.push(el('h3', { text: 'Diagnostics on this device' }));
+    const seen = DIAG_AREAS.filter(([key]) => diagnostics[key]?.text);
+    if (!seen.length) nodes.push(note('Nothing recorded yet. Open an Item Market or bazaar page.'));
+    for (const [key, name] of seen) {
+      nodes.push(el('div', { class: 'row activity', 'data-ttt-diag': key },
+        el('div', { class: 'info' }, el('div', { class: 'name', text: name }),
+          el('div', { class: 'desc', text: `${new Date(diagnostics[key].at).toLocaleTimeString()} · ${diagnostics[key].text}` }))));
+    }
+    if (seen.length) nodes.push(el('button', { class: 'act', type: 'button', text: 'Clear diagnostics', onclick: () => { diagnostics = {}; save(DIAG, {}); scheduleRender(); } }));
+    nodes.push(note('The latest result for each step, kept on this device only. No keys, player details or page contents.'));
     return nodes;
   }
 
