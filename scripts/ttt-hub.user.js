@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.13.6
+// @version      0.13.7
 // @description  TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -43,7 +43,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.13.6';
+  const VERSION = '0.13.7';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -2087,6 +2087,35 @@
     const identity = () => [row.dataset.id, row.dataset.listingId, row.dataset.userId,
       row.querySelector('a[href*="profiles.php"]')?.href, row.querySelector('[class*="userInfoBox"]')?.textContent].join('|');
     const seller = identity(), started = performance.now();
+    // Item Market may replace the whole seller row, including its seller and price.
+    // Pin the position between the original neighbours. Never search other sellers for Yes.
+    const list = row.parentElement, prev = row.previousElementSibling, next = row.nextElementSibling;
+    const slotControls = 'button, a, [role="button"], input[type="button"], input[type="submit"]';
+    const oldControls = new Set(row.querySelectorAll(slotControls));
+    // Buy ceilings also work before a shop catalogue has been fetched.
+    const imageNames = market && !names.get(product) ? new Set([...document.querySelectorAll(
+      'img[alt][src*="/items/' + id + '/"],img[alt][data-src*="/items/' + id + '/"]'
+    )].filter(n => n.getClientRects().length).map(n => n.alt.trim().toLowerCase()).filter(Boolean)) : new Set();
+    const itemName = market && names.get(product) === Number(id) ? product :
+      imageNames.size === 1 ? [...imageNames][0] : '';
+    function marketStrip() {
+      if (!market || !list?.isConnected || !itemName || (prev && prev.parentElement !== list)) return;
+      const slot = prev ? prev.nextElementSibling : list.firstElementChild;
+      if (!slot || slot.nextElementSibling !== next || (row.isConnected && slot !== row) ||
+          slot.querySelector('input:not([type="button"]):not([type="hidden"]), [class*="sellerRow"]')) return;
+      if (slot === row && (row.contains(price) || row.contains(input))) return;
+      const shownId = rowId(slot);
+      if (shownId === false || (shownId && String(shownId) !== String(id))) return;
+      const controls = [...slot.querySelectorAll(slotControls)].filter(usableBuy);
+      const yes = controls.filter(b => /^yes$/i.test(controlText(b)));
+      if (yes.length !== 1 || oldControls.has(yes[0]) ||
+          controls.filter(b => /^no$/i.test(controlText(b))).length !== 1) return;
+      const text = slot.innerText.replace(/\s+/g, ' ').trim();
+      const prompt = text.match(/^buy\s+([\d,]+)\s*[x×]\s*(.+?)\s+for\s+\$([\d,]+)\s*\?\s*yes\s*no(?:\s*[×✕x])?$/i);
+      if (!prompt || wholeNumber(prompt[1]) !== qty || prompt[2].trim().toLowerCase() !== itemName ||
+          wholeNumber(prompt[3]) !== total) return;
+      return yes[0];
+    }
     const dialogs = 'dialog,[role="dialog"],[aria-modal="true"],[class*="confirmDialog"],[class*="confirmationModal"],[class*="confirmWrapper_"],[class*="confirmation_"],[class*="confirmPurchase_"]';
     const existing = new Set([...document.querySelectorAll(dialogs)].filter(usableBuy));
     const candidates = root => [...root.querySelectorAll(buyControls)].filter(b => usableBuy(b) &&
@@ -2095,7 +2124,17 @@
     if (candidates(row).length) return;
     function finish() {
       if (sequence !== buySequence || mode !== settings.oneClick || document.hidden || location.href !== url ||
-          performance.now() - started > 2000 || !row.isConnected || identity() !== seller || !under() || !(total <= walletMoney())) return;
+          performance.now() - started > 2000 || !under() || !(total <= walletMoney())) return;
+      if (market && (!row.isConnected || (!row.contains(price) && !row.contains(input)))) {
+        const yes = marketStrip();
+        if (yes) return submitOnce(yes);
+        if (!row.isConnected || identity() !== seller) {
+          buyStatus('The seller row was replaced. Check the item, quantity and total manually.');
+          requestAnimationFrame(finish);
+          return;
+        }
+      }
+      if (!row.isConnected || identity() !== seller) return;
       const currentInput = quantityInput(row);
       const replaced = !row.contains(input) || !row.contains(price);
       if ((currentInput && currentInput !== input) || (row.contains(input) && amount() !== qty) ||
@@ -2135,6 +2174,9 @@
         const named = product && names.get(product) === Number(id) && promptName === product;
         if (outside && !promptId && !named && !(group.id && buy.getAttribute('aria-controls') === group.id)) return;
       }
+      submitOnce(yes);
+    }
+    function submitOnce(yes) {
       ++buySequence;
       lastPurchase = performance.now();
       // If Confirm replaces Buy under the cursor, ignore the second half of a double click.
@@ -2180,7 +2222,17 @@
       el('h3', { text: 'Pricing' }),
       el('a', { class: 'act primary', href: pricingUrl, target: '_blank', rel: 'noopener', 'data-ttt-pricing-link': '1', text: 'Edit in Dashboard · Finance › Pricing ↗' }),
       note('Buy ceilings and listing prices are set on the Dashboard and arrive here through TTT Connect sync.'),
+      el('h3', { text: 'NPC and Export prices' }),
+      note('Buy ceilings work without a Torn key. Shop prices come from Torn on this device. Sync only brings over your settings and price rules.'),
       note(priceStatus()),
+      !tornKey(priceKey()) ? el('button', { class: 'act', type: 'button', 'data-ttt-shop-setup': '1',
+        text: 'Set up shop prices in General', onclick: () => {
+          settingsSection = 'general';
+          render();
+          const field = panel.querySelector('.hub-key input');
+          field?.scrollIntoView({ block: 'center' });
+          field?.focus();
+        } }) : null,
       tornKey(priceKey()) ? el('button', { class: 'act', type: 'button', text: 'Refresh shop prices', onclick: () => {
         if (Date.now() < retryAt) { priceMessage = 'Please wait a minute between price checks.'; scheduleRender(); return; }
         priceMessage = ''; refreshPrices(true); scheduleRender();
