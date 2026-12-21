@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.13.12
+// @version      0.13.13
 // @description  TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -43,7 +43,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.13.12';
+  const VERSION = '0.13.13';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -1188,7 +1188,7 @@
   }
   function quantityInput(container) {
     const inputs = [...container.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"])')]
-      .filter(input => !input.disabled && !input.readOnly && input.getClientRects().length && !input.hasAttribute(PRICE_RULE_ATTR));
+      .filter(input => !input.disabled && !input.readOnly && input.getClientRects().length && !input.hasAttribute(PRICE_RULE_ATTR) && !input.closest('[data-ttt-pda-order]'));
     return inputs.length === 1 ? inputs[0] : null;
   }
   const sellerRowSelector = '[class*="sellerRow"],[class*="itemListing"],[class*="rowWrapper"]';
@@ -1198,7 +1198,7 @@
   }
   // Stock on offer: the field's max, else one "N available / in stock / left" or "xN" in the listing. Else unknown.
   function listedStock(container, input) {
-    const max = wholeNumber(input.max || input.getAttribute('max'));
+    const max = wholeNumber(input?.max || input?.getAttribute('max'));
     const stockLabel = container.querySelector('[data-testid="amount-value"],[data-testid="buy-item-amount"]');
     if (stockLabel) {
       const available = wholeNumber(stockLabel.textContent.match(/[\d,]+/)?.[0]);
@@ -1207,7 +1207,7 @@
     if (container.matches(sellerRowSelector)) {
       // Compact Item Market rows can present only a number or "Available: 12".
       const available = new Set();
-      const mobileQty = IS_PDA ? ',[class*="quantity_" i],[class*="qty_" i],[class*="amount_" i],[class*="availableMobile_" i]' : '';
+      const mobileQty = IS_PDA ? ',[class*="quantity_" i],[class*="qty_" i],[class*="amount_" i],[class*="availableMobile_" i],[class*="quantityMobile_" i],[class*="amountMobile_" i],[class*="qtyMobile_" i]' : '';
       for (const n of container.querySelectorAll('[class*="available_"],[data-available],[class*="stock_"]' + mobileQty)) {
         if (!n.getClientRects().length) continue;
         const raw = n.dataset.available || n.innerText || n.getAttribute('aria-label') || '';
@@ -1501,6 +1501,143 @@
     }
     transfer();
   }
+  // The compact market mounts one order panel at a time. Keep inert, local
+  // controls in each eligible row until a real tap requests that seller's form.
+  const marketBars = new Map();
+  const failedCarts = new WeakSet();
+  const pdaMarketCss = `
+    [data-ttt-pda-seller="static"]{position:relative}
+    [data-ttt-pda-order]{position:absolute;right:0;top:0;bottom:0;z-index:3;display:flex;align-items:stretch;
+      width:var(--ttt-order-width);background:#202124;color:#fff;box-sizing:border-box}
+    [data-ttt-pda-order] :is(input,button){min-width:0!important;padding:0!important;margin:0!important;
+      height:100%!important;border:0!important;box-sizing:border-box!important;text-align:center!important;
+      font:700 12px/1 Arial,sans-serif!important;color:white!important;background:#101114!important}
+    [data-ttt-pda-order] input{flex:1;width:0!important;background:#08090b!important}
+    [data-ttt-pda-order] button:first-child{width:23%!important;background:linear-gradient(#565656,#282828)!important}
+    [data-ttt-pda-order] button:last-child{width:38%!important;background:#383c40!important;border-radius:4px!important}
+    [data-ttt-pda-order] button[data-ready]{background:linear-gradient(#198553,#07532f)!important;box-shadow:inset 0 0 0 2px #55ed99!important}
+    [data-ttt-pda-order] button:disabled{opacity:.5}
+    [data-ttt-pda-seller] [data-ttt-deal]::after{margin-left:4px}
+  `;
+  function sellerKey(row) {
+    return [row.dataset.id,row.dataset.listingId,row.dataset.userId,row.querySelector('a[href*="profiles.php"]')?.href,
+      row.querySelector('[class*="userInfoBox"]')?.textContent,row.querySelector('img[src*="sig"]')?.src].join('|');
+  }
+  function mobileOffer(row) {
+    if (!row.isConnected || row.querySelector('[class*="isBlockedForBuying_"]')) return;
+    const prices = listingPrices(row,priceSelector);
+    if (prices.length !== 1) return;
+    const price = prices[0], unit = unitPrice(price);
+    const id = listingId(price,location.href.match(/[?&#/]itemID=(\d+)(?:[&#/]|$)/i)?.[1]);
+    const stock = listedStock(row,null);
+    if (!itemId(id) || !positive(stock) || !positive(unit)) return;
+    const deal = assistable(id,unit);
+    const quick = settings.oneClick === 'all' || (settings.oneClick === 'eligible' && deal);
+    const fill = settings.autoQty && deal;
+    const limit = Math.min(stock,Math.floor(walletMoney()/unit));
+    if ((!quick && !fill) || !positive(limit)) return;
+    const key = JSON.stringify([location.href,id,unit,stock,sellerKey(row),quick,fill]);
+    return {id,unit,stock,limit,quick,fill,price,key};
+  }
+  function removeMarketBar(row) {
+    marketBars.get(row)?.bar.remove();
+    row.removeAttribute('data-ttt-pda-seller');
+    marketBars.delete(row);
+  }
+  function renderMarketBars(enabled) {
+    const keep = new Set();
+    if (enabled && (settings.autoQty || oneClickActive('market'))) {
+      const seen = new Set();
+      for (const seller of document.querySelectorAll(sellerRowSelector)) {
+        const row = marketRow(seller);
+        if (seen.has(row)) continue;
+        seen.add(row);
+        if (quantityInput(orderPanel(row)) || /do you want to buy|buy\s*[\d,]+\s*[x×]/i.test(row.innerText)) continue;
+        const carts = [...row.querySelectorAll(buyControls+',a[class*="cart" i],[class*="cartButton_" i],[class*="buyButton_"]')].filter(b => !b.closest('[data-ttt-pda-order]') &&
+          usableBuy(b) && !failedCarts.has(b) && !b.textContent.trim() &&
+          !b.matches('[class*="disabled" i]') && typeof b.click === 'function' &&
+          (isBuy(b) || /cart|buy/i.test(b.className+' '+controlText(b)) || b.querySelector('[class*="cart" i]')));
+        if (carts.length !== 1) continue;
+        const cart = carts[0], info = mobileOffer(row);
+        if (!info || !(info.price.compareDocumentPosition(cart) & Node.DOCUMENT_POSITION_FOLLOWING)) continue;
+        const width = Math.round(row.getBoundingClientRect().right - info.price.getBoundingClientRect().right);
+        if (width < 70 || width > row.clientWidth * .55) continue;
+        keep.add(row);
+        const old = marketBars.get(row);
+        if (old?.cart === cart && old.key === info.key && old.bar.parentElement === row) {
+          old.update(width);
+          continue;
+        }
+        if (old) removeMarketBar(row);
+        const max = el('button',{type:'button',text:'↑','aria-label':'Maximum affordable quantity'});
+        const qty = el('input',{type:'text',inputmode:'numeric',maxlength:10,'aria-label':'Order quantity, '+info.stock+' available'});
+        const buy = el('button',{type:'button',text:'BUY'});
+        const bar = el('div',{'data-ttt-pda-order':'',role:'group','aria-label':'Buy at '+money(info.unit)+' each'},max,qty,buy);
+        let edited = false;
+        function update(size) {
+          if (size && bar.style.getPropertyValue('--ttt-order-width') !== size+'px') bar.style.setProperty('--ttt-order-width',size+'px');
+          const limit = Math.min(info.stock,Math.floor(walletMoney()/info.unit));
+          if (!edited) qty.value = String(info.fill ? limit : 1);
+          const n = wholeNumber(qty.value);
+          const disabled = !positive(n) || !(n <= limit);
+          if (buy.disabled !== disabled) buy.disabled = disabled;
+          buy.toggleAttribute('data-ready',info.quick && !disabled);
+          buy.title = disabled ? 'Check quantity' : 'Buy '+n+' for '+money(n*info.unit);
+        }
+        qty.addEventListener('input',()=>{edited=true;update();});
+        bar.addEventListener('click',e=>{
+          e.stopPropagation();
+          if (!e.isTrusted || e.detail > 1 || e.button || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+          const current = mobileOffer(row);
+          if (current?.key !== info.key || !row.contains(cart) || !usableBuy(cart) || cart.matches('[class*="disabled" i]')) { scheduleScan(); return; }
+          if (e.target === max) { edited=true; qty.value=String(current.limit); update(); return; }
+          const n = wholeNumber(qty.value);
+          if (e.target !== buy || !positive(n) || n > current.limit || document.hidden ||
+              performance.now()-lastPurchase < 750 || quantityInput(orderPanel(row))) return;
+          removeMarketBar(row);
+          openMobileOrder(e,row,cart,info,n);
+        });
+        row.setAttribute('data-ttt-pda-seller',getComputedStyle(row).position);
+        row.append(bar);
+        marketBars.set(row,{cart,key:info.key,bar,update});
+        update(width);
+      }
+    }
+    for (const row of marketBars.keys()) if (!keep.has(row)) removeMarketBar(row);
+  }
+  function openMobileOrder(event,row,cart,info,n) {
+    const serial = ++desktopOrder, start = performance.now();
+    pdaCart = {row,next:row.nextElementSibling,url:location.href};
+    const valid = () => serial === desktopOrder && !document.hidden && performance.now()-start < 1200 &&
+      mobileOffer(row)?.key === info.key && n*info.unit <= walletMoney();
+    failedCarts.add(cart);
+    cart.click();
+    function transfer() {
+      if (!valid()) { scheduleScan(); return; }
+      const panel = orderPanel(row), input = quantityInput(panel);
+      const question = input && pdaQuestion(panel,input);
+      if (!question) { requestAnimationFrame(transfer); return; }
+      failedCarts.delete(cart);
+      const buttons = [...question.box.querySelectorAll(buyControls)].filter(b => b !== cart && isBuy(b) &&
+        (input.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING));
+      if (buttons.length !== 1 || typedQty.has(input) || n > listedStock(row,input)) return;
+      const native = buttons[0];
+      typedQty.add(input);
+      if (wholeNumber(input.value) !== n) setValue(input,n);
+      requestAnimationFrame(()=>{
+        if (!valid() || !usableBuy(native) || !panel.contains(native) || quantityInput(panel) !== input ||
+            (prices.get(Number(info.id))?.name || question.name).trim().toLowerCase() !== question.name ||
+            wholeNumber(input.value) !== n || pdaQuestion(panel,input)?.name !== question.name) return;
+        if (info.quick) {
+          paintQuickBuys(true,panel);
+          if (!native.hasAttribute('data-ttt-quick-buy')) return;
+          manualBuy(event,native);
+        }
+        native.click();
+      });
+    }
+    requestAnimationFrame(transfer);
+  }
   function scan() {
     scanTimer = null;
     const market = /[?&]sid=itemmarket(?:&|$)/i.test(location.search) && !/view=(?:add|sell|manage)/i.test(location.hash);
@@ -1564,6 +1701,7 @@
     }
     if (IS_PDA) renderPdaStrips(pdaCards);
     populateQuantities(hits);
+    if (IS_PDA) renderMarketBars(market && !/view=edit/i.test(location.hash));
     paintQuickBuys(market);
     placeBadges(badges);
     for (const old of markedCards) if (!cards.has(old)) delete old.dataset.tttBazaarDeal;
@@ -1578,6 +1716,7 @@
   }
   function startCompanion() {
     document.head.append(el('style',{text:desktopCss}));
+    if (IS_PDA) document.head.append(el('style',{text:pdaMarketCss}));
     document.head.append(el('style',{text:
       '[data-ttt-quick-buy]{background:linear-gradient(#198553,#07532f)!important;color:white!important;outline:2px solid #55ed99!important;outline-offset:-2px;box-shadow:inset 0 0 0 30px #00874455!important}' +
       '[data-ttt-quick-buy]:hover{filter:brightness(1.2)}'}));
@@ -1604,6 +1743,7 @@
     document.addEventListener('input', event => {
       const input = event.composedPath()[0];
       if (event.isTrusted && input instanceof HTMLInputElement) typedQty.add(input);
+      if (input.closest?.('[data-ttt-pda-order]')) return;
       const row = marketRow(input);
       if (row && oneClickActive('market') && /[?&]sid=itemmarket(?:&|$)/i.test(location.search)) {
         if (event.isTrusted) paintQuickBuys(true,orderPanel(row));
@@ -2308,6 +2448,7 @@
     return (IS_PDA && node.closest?.('[class*="rowWrapper"]')) || node.closest?.(sellerRowSelector);
   }
   function rememberCart(event) {
+    if (event.target.closest?.('[data-ttt-pda-order]')) return;
     if (!event.isTrusted || !/[?&]sid=itemmarket(?:&|$)/i.test(location.search)) return;
     const row = marketRow(event.target);
     if (!row || quantityInput(orderPanel(row)) || listingPrices(row,priceSelector).length !== 1) return;
@@ -2328,7 +2469,7 @@
       for (const row of scope === document ? document.querySelectorAll(sellerRowSelector) : [scope]) {
         const panel = orderPanel(row);
         for (const b of panel.querySelectorAll(buyControls)) {
-          if ((scope === document && marketRow(b) !== row) || !isBuy(b) || !usableBuy(b)) continue;
+          if (b.closest('[data-ttt-pda-order]') || (scope === document && marketRow(b) !== row) || !isBuy(b) || !usableBuy(b)) continue;
           const plan = buyPlan(b,true,false,location.href,settings.oneClick);
           if (!plan) continue;
           ready.add(b);
@@ -2352,7 +2493,7 @@
     const sequence = ++buySequence;
     if (event.button !== 0 || event.ctrlKey || event.shiftKey || event.altKey || event.metaKey ||
         document.hidden || performance.now() - lastPurchase < 750) return;
-    if (!forwardedBuy && event.target.closest?.('[data-ttt-inline-cart]')) return;
+    if (!forwardedBuy && event.target.closest?.('[data-ttt-inline-cart],[data-ttt-pda-order]')) return;
     const buy = forwardedBuy || event.target.closest?.(buyControls);
     if (!buy || !usableBuy(buy) || !isBuy(buy)) return;
     const url = location.href, mode = settings.oneClick;
