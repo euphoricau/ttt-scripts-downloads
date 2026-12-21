@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.13.8
+// @version      0.13.9
 // @description  TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -43,7 +43,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.13.8';
+  const VERSION = '0.13.9';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -1291,8 +1291,14 @@
     [data-ttt-inline-card]{position:relative!important;box-sizing:border-box!important;padding-right:49px!important}
     [data-ttt-inline-card] [data-testid="description"]{min-width:0!important;max-width:100%;overflow:hidden}
     [data-ttt-inline-card] [data-testid="name"]{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-    [data-ttt-inline-card] > [data-ttt-resale-badge]{right:51px!important}
-    [data-ttt-inline-card] [data-ttt-deal]::after{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    [data-ttt-inline-card] [data-ttt-resale-badge]{left:4px!important;right:auto!important;top:4px!important}
+    [data-ttt-inline-card][data-ttt-quotes]{padding-top:3px!important;padding-bottom:21px!important}
+    [data-ttt-price-strip]{position:absolute;left:3px;right:50px;bottom:2px;height:17px;box-sizing:border-box;
+      display:flex;align-items:center;justify-content:space-evenly;white-space:nowrap;overflow:hidden;
+      font:600 10px/16px Arial,sans-serif;background:#11131acc;border-radius:3px;color:#898997;z-index:2}
+    [data-ttt-price-strip] span:nth-child(1){color:#dfbdff}
+    [data-ttt-price-strip] span:nth-child(2){color:#81eac1}
+    [data-ttt-price-strip] span:nth-child(3){color:#96d7ff}
     [data-ttt-inline-cart]{position:absolute;inset:1px 1px 1px auto;width:46px;display:grid;grid-template-rows:minmax(21px,1fr) 22px 20px;
       background:#15171c;border-left:1px solid #ffffff22;z-index:4;align-items:stretch;border-radius:0 4px 4px 0}
     [data-ttt-inline-cart] :is(button,input){box-sizing:border-box!important;padding:0!important;margin:0!important;width:100%!important;
@@ -1322,8 +1328,36 @@
   }
   function unmountCart(card) {
     desktopCards.get(card)?.bar.remove();
+    desktopCards.get(card)?.strip.remove();
+    card.removeAttribute('data-ttt-quotes');
     desktopCards.delete(card);
     card.removeAttribute('data-ttt-inline-card');
+  }
+  function updatePriceStrip(card, strip, id) {
+    const quote = prefs.npc && prices.get(Number(id));
+    const values = [prefs.targets[id], quote?.sell, validExport(quote) ? quote.exportSell : null];
+    if (!values.some(positive)) {
+      strip.remove();
+      card.removeAttribute('data-ttt-quotes');
+      return;
+    }
+    const amounts = values.map(n => positive(n) ? money(n) : '—');
+    const labels = ['Ceiling', 'NPC', 'Export'];
+    const full = amounts.map((amount,i) => amount + ' ' + labels[i]).join(' | ');
+    if (strip.parentElement === card && strip.title === full && strip.dataset.width === String(card.clientWidth)) return;
+    card.setAttribute('data-ttt-quotes','');
+    if (strip.parentElement !== card) card.append(strip);
+    strip.dataset.width = String(card.clientWidth);
+    strip.title = full;
+    strip.setAttribute('aria-label',full);
+    const draw = (names, numbers) => strip.replaceChildren(...numbers.flatMap((amount,i) =>
+      [...(i ? [' | '] : []), el('span',{text:amount + ' ' + names[i]})]));
+    draw(labels, amounts);
+    if (strip.scrollWidth > strip.clientWidth) draw(['Ceil','NPC','Exp'], amounts);
+    if (strip.scrollWidth > strip.clientWidth) {
+      const compact = new Intl.NumberFormat('en-US',{notation:'compact',maximumSignificantDigits:3});
+      draw(['Ceil','NPC','Exp'],values.map((n,i)=> positive(n) && n >= 10000 ? '$'+compact.format(n) : amounts[i]));
+    }
   }
   function renderDesktopCards(enabled) {
     const keep = new Set();
@@ -1342,8 +1376,10 @@
       const buy = el('button',{type:'button',text:'Buy','aria-label':'Buy '+info.name});
       const max = el('button',{type:'button',text:'MAX','aria-label':'Max quantity for '+info.name});
       const bar = el('div',{'data-ttt-inline-cart':'',role:'group','aria-label':info.name},qty,buy,max);
+      const strip = el('div',{'data-ttt-price-strip':'',role:'group'});
       const limit = () => Math.min(info.stock,Math.floor(walletMoney()/info.unit));
       function update() {
+        updatePriceStrip(card,strip,info.id);
         const n = wholeNumber(qty.value), capacity = limit();
         const unavailable = !positive(n) || n > info.stock || (Number.isFinite(capacity) && n > capacity);
         if (max.disabled !== !positive(capacity)) max.disabled = !positive(capacity);
@@ -1365,7 +1401,7 @@
       });
       card.setAttribute('data-ttt-inline-card','');
       card.append(bar);
-      desktopCards.set(card,{bar,open,key:info.key,update});
+      desktopCards.set(card,{bar,open,key:info.key,update,strip});
       update();
     }
     for (const card of desktopCards.keys()) if (!keep.has(card)) unmountCart(card);
@@ -1436,6 +1472,7 @@
         if (card) {
           cards.add(card);
           if (card.dataset.tttBazaarDeal !== label) card.dataset.tttBazaarDeal = label;
+          if (card.closest('[data-ttt-inline-card]')) continue;
         }
         found.add(node);
         if (node.dataset.tttDeal !== label) node.dataset.tttDeal = label;
