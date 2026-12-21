@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.13.9
+// @version      0.13.10
 // @description  TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -43,7 +43,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.13.9';
+  const VERSION = '0.13.10';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -1443,7 +1443,7 @@
     let checked = 0, unmatched = 0, flagged = 0;
     const desktop = bazaar && desktopEnabled();
     renderDesktopCards(desktop);
-    const active = (market || bazaar) && (Object.keys(prefs.targets).length || prefs.npc || assist || desktop);
+    const active = (market || bazaar) && (Object.keys(prefs.targets).length || prefs.npc || assist || desktop || (market && oneClickActive('market')));
     if (active) {
       observer.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true,
         attributeFilter: ['src', 'data-src', 'srcset', 'aria-controls', 'alt', 'data-item', 'data-item-id', 'data-itemid', 'data-unit-price', 'data-money', 'data-available', 'max', 'disabled', 'hidden', 'aria-expanded', 'aria-hidden'] });
@@ -1490,6 +1490,7 @@
       diagnose('listings', text);
     }
     populateQuantities(hits);
+    paintQuickBuys(market);
     placeBadges(badges);
     for (const old of markedCards) if (!cards.has(old)) delete old.dataset.tttBazaarDeal;
     markedCards.clear();
@@ -1503,6 +1504,9 @@
   }
   function startCompanion() {
     document.head.append(el('style',{text:desktopCss}));
+    document.head.append(el('style',{text:
+      '[data-ttt-quick-buy]{background:linear-gradient(#198553,#07532f)!important;color:white!important;outline:2px solid #55ed99!important;outline-offset:-2px;box-shadow:inset 0 0 0 30px #00874455!important}' +
+      '[data-ttt-quick-buy]:hover{filter:brightness(1.2)}'}));
     addEventListener('resize',scheduleScan);
     document.addEventListener('click',e=>{ if(e.isTrusted) ++desktopOrder; },true);
     document.addEventListener('keydown',e=>{ if(e.isTrusted && e.key === 'Escape') ++desktopOrder; },true);
@@ -1525,6 +1529,11 @@
     document.addEventListener('input', event => {
       const input = event.composedPath()[0];
       if (event.isTrusted && input instanceof HTMLInputElement) typedQty.add(input);
+      const row = input.closest?.(sellerRowSelector);
+      if (row && oneClickActive('market') && /[?&]sid=itemmarket(?:&|$)/i.test(location.search)) {
+        if (event.isTrusted) paintQuickBuys(true,row);
+        else scheduleScan();
+      }
     }, true);
     scan();
     // Desktop cards can reveal an already mounted input on hover or after a CSS transition.
@@ -2203,13 +2212,38 @@
   // Only a player's Buy click can arm one short, listing-scoped confirmation.
   const ONE_CLICK_SURFACES = [{ id: 'market' }, { id: 'bazaar' }];
   const oneClickActive = surface => settings.oneClick !== 'off' && ONE_CLICK_SURFACES.some(x => x.id === surface);
-  const buyControls = 'button, [role="button"], input[type="button"], input[type="submit"], a.buy-link, a[class*="confirmButton_"], a[class*="cancelButton_"]';
+  const buyControls = 'button, [role="button"], input[type="button"], input[type="submit"], a.buy-link, a[class*="buyButton_"], [data-testid="buy-button"], a[class*="confirmButton_"], a[class*="cancelButton_"]';
   const controlText = b => ((b.matches('input') ? b.value : b.textContent.trim()) || b.getAttribute('aria-label') || b.title || '').trim();
   let purchaseStatus = '';
   const buyStatus = text => { purchaseStatus = text; diagnose('confirm', text); };
   const usableBuy = b => b.isConnected && b.getClientRects().length && !b.matches(':disabled,[aria-disabled="true"]')
     && !b.closest('[hidden],[inert],[aria-hidden="true"]') && getComputedStyle(b).visibility === 'visible';
   let buySequence = 0, lastPurchase = -Infinity;
+  const isBuy = b => /^buy(?: now| item(?:s)?| this item)?$/i.test(controlText(b)) ||
+    (b.matches('[class*="buyButton_"],[data-testid="buy-button"],a.buy-link') && /^buy\b/i.test(controlText(b) || 'Buy'));
+  function paintQuickBuys(market, scope = document) {
+    const ready = new Set();
+    if (market && oneClickActive('market') && !/view=(?:add|sell|manage|edit)/i.test(location.hash)) {
+      for (const row of scope === document ? document.querySelectorAll(sellerRowSelector) : [scope]) {
+        for (const b of row.querySelectorAll(buyControls)) {
+          if (b.closest(sellerRowSelector) !== row || !isBuy(b) || !usableBuy(b)) continue;
+          const plan = buyPlan(b,true,false,location.href,settings.oneClick);
+          if (!plan) continue;
+          ready.add(b);
+          b.dataset.tttQuickBuy = plan.id + '/' + plan.unit + '/' + plan.qty;
+          if (!b.hasAttribute('aria-description') || b.hasAttribute('data-ttt-quick-label')) {
+            b.dataset.tttQuickLabel = 'One-click Buy, ' + plan.qty + ' for $' + plan.total.toLocaleString('en-US');
+            b.setAttribute('aria-description',b.dataset.tttQuickLabel);
+          }
+        }
+      }
+    }
+    for (const b of scope.querySelectorAll('[data-ttt-quick-buy]')) if (!ready.has(b)) {
+      if (b.getAttribute('aria-description') === b.dataset.tttQuickLabel) b.removeAttribute('aria-description');
+      delete b.dataset.tttQuickBuy;
+      delete b.dataset.tttQuickLabel;
+    }
+  }
   function manualBuy(event, forwardedBuy) {
     if (!event.isTrusted || settings.oneClick === 'off') return;
     if (event.detail > 1) return;
@@ -2218,14 +2252,22 @@
         document.hidden || performance.now() - lastPurchase < 750) return;
     if (!forwardedBuy && event.target.closest?.('[data-ttt-inline-cart]')) return;
     const buy = forwardedBuy || event.target.closest?.(buyControls);
-    if (!buy || !usableBuy(buy) || !(/^buy(?: now| item(?:s)?| this item)?$/i.test(controlText(buy)) ||
-        (buy.matches('[class*="buyButton_"]') && /^buy\b/i.test(controlText(buy) || 'Buy')))) return;
+    if (!buy || !usableBuy(buy) || !isBuy(buy)) return;
     const url = location.href, mode = settings.oneClick;
     const market = /[?&]sid=itemmarket(?:&|$)/i.test(location.search);
     const bazaar = location.pathname === '/bazaar.php' || /[?&]sid=bazaar(?:&|$)/i.test(location.search);
     if (!(market || bazaar) || /view=(?:add|sell|manage|edit)/i.test(location.hash) ||
         (bazaar && /add|manage|edit/i.test(location.hash))) return;
     buyStatus('Could not match Buy to a single listing.');
+    const plan = buyPlan(buy,market,bazaar,url,mode,buyStatus);
+    if (!plan) return;
+    if (market && buy.dataset.tttQuickBuy !== plan.id + '/' + plan.unit + '/' + plan.qty) {
+      scheduleScan();
+      return buyStatus('Quick Buy was not ready for this order. Confirm manually.');
+    }
+    watchConfirmation(event,forwardedBuy,buy,market,url,mode,sequence,plan);
+  }
+  function buyPlan(buy,market,bazaar,url,mode,report = () => {}) {
     const row = market ? buy.closest(sellerRowSelector) : buy.closest('[data-testid="item"]') ||
       buy.closest('[class^="item_"],[class*=" item_"],[class*="itemCard"],[class*="bazaarItem"],.items-list > li') || buy.closest(bazaarCards);
     if (!row || row.querySelector('[class*="isBlockedForBuying_"]')) return;
@@ -2234,7 +2276,7 @@
       listingPrices(row, market ? priceSelector : bazaarPrices);
     const input = quantityInput(row);
     if (!input || prices.length !== 1) {
-      buyStatus(!input ? 'Waiting for a visible quantity field.' : 'Could not identify a single listing price.');
+      report(!input ? 'Waiting for a visible quantity field.' : 'Could not identify a single listing price.');
       return;
     }
     const price = prices[0], selected = url.match(/[?&#/]itemID=(\d+)(?:[&#/]|$)/i)?.[1];
@@ -2245,20 +2287,27 @@
     const total = unit * qty, under = () => mode === 'all' || assistable(id, unit);
     if (!itemId(id) || !positive(unit) || !positive(qty) || !positive(total) || !positive(stock) ||
         qty > stock || !(total <= walletMoney()) || !under()) {
-      buyStatus(!under() ? 'Listing is not eligible: not below your buy ceiling and no opted-in resale deal with fresh quotes.' : 'Check the quantity, item, price, available stock and your money.');
+      report(!under() ? 'Listing is not eligible: not below your buy ceiling and no opted-in resale deal with fresh quotes.' : 'Check the quantity, item, price, available stock and your money.');
       return;
     }
+    return {row,input,price,identify,readPrice,amount,id,unit,qty,stock,total,under};
+  }
+  function watchConfirmation(event,forwardedBuy,buy,market,url,mode,sequence,plan) {
+    const {row,input,price,identify,readPrice,amount,id,unit,qty,stock,total,under} = plan;
     buyStatus('No matching confirmation appeared for this listing.');
-    const product = (row.querySelector('img[alt], [class*="itemName"]')?.alt ||
+    const product = ((market && prices.get(Number(id))?.name) || row.querySelector('img[alt], [class*="itemName"]')?.alt ||
       catalogueData.items?.find(i => String(i.id) === String(id))?.name || '').trim().toLowerCase();
     const identity = () => [row.dataset.id, row.dataset.listingId, row.dataset.userId,
       row.querySelector('a[href*="profiles.php"]')?.href, row.querySelector('[class*="userInfoBox"]')?.textContent].join('|');
     const seller = identity(), started = performance.now();
     // Item Market may replace the whole seller row, including its seller and price.
     // Pin the position between the original neighbours. Never search other sellers for Yes.
-    const list = row.parentElement, prev = row.previousElementSibling, next = row.nextElementSibling;
+    const wrapper = market && row.closest('li[class*="rowWrapper"]');
+    const anchor = wrapper || row;
+    if (wrapper && [...wrapper.querySelectorAll(buyControls)].filter(b => isBuy(b) && usableBuy(b)).length !== 1) return;
+    const list = anchor.parentElement, prev = anchor.previousElementSibling, next = anchor.nextElementSibling;
     const slotControls = 'button, a, [role="button"], input[type="button"], input[type="submit"]';
-    const oldControls = new Set(row.querySelectorAll(slotControls));
+    const oldControls = new Set([...anchor.querySelectorAll(slotControls)].filter(usableBuy));
     // Buy ceilings also work before a shop catalogue has been fetched.
     const imageNames = market && !names.get(product) ? new Set([...document.querySelectorAll(
       'img[alt][src*="/items/' + id + '/"],img[alt][data-src*="/items/' + id + '/"]'
@@ -2267,18 +2316,22 @@
       imageNames.size === 1 ? [...imageNames][0] : '';
     function marketStrip() {
       if (!market || !list?.isConnected || !itemName || (prev && prev.parentElement !== list)) return;
-      const slot = prev ? prev.nextElementSibling : list.firstElementChild;
-      if (!slot || slot.nextElementSibling !== next || (row.isConnected && slot !== row) ||
-          slot.querySelector('input:not([type="button"]):not([type="hidden"]), [class*="sellerRow"]')) return;
-      if (slot === row && (row.contains(price) || row.contains(input))) return;
+      let slot = prev ? prev.nextElementSibling : list.firstElementChild;
+      if (slot === anchor && !anchor.getClientRects().length) slot = anchor.nextElementSibling;
+      if (!slot || slot === next || slot.nextElementSibling !== next ||
+          (anchor.isConnected && slot !== anchor && (anchor.getClientRects().length || slot.previousElementSibling !== anchor)) ||
+          quantityInput(slot)) return;
       const shownId = rowId(slot);
       if (shownId === false || (shownId && String(shownId) !== String(id))) return;
-      const controls = [...slot.querySelectorAll(slotControls)].filter(usableBuy);
+      const messages = [...slot.querySelectorAll('[class*="confirmMessage_"]')].filter(usableBuy);
+      if (messages.length > 1) return;
+      const message = messages[0] || slot;
+      const controls = [...message.querySelectorAll(slotControls)].filter(usableBuy);
       const yes = controls.filter(b => /^yes$/i.test(controlText(b)));
       if (yes.length !== 1 || oldControls.has(yes[0]) ||
           controls.filter(b => /^no$/i.test(controlText(b))).length !== 1) return;
-      const text = slot.innerText.replace(/\s+/g, ' ').trim();
-      const prompt = text.match(/^buy\s+([\d,]+)\s*[x×]\s*(.+?)\s+for\s+\$([\d,]+)\s*\?\s*yes\s*no(?:\s*[×✕x])?$/i);
+      const text = message.innerText.replace(/\s+/g, ' ').trim();
+      const prompt = text.match(/^buy\s*([\d,]+)\s*[x×]\s*(.+?)\s*for\s*\$\s*([\d,]+)\s*\?\s*yes\s*no(?:\s*[×✕x])?$/i);
       if (!prompt || wholeNumber(prompt[1]) !== qty || prompt[2].trim().toLowerCase() !== itemName ||
           wholeNumber(prompt[3]) !== total) return;
       return yes[0];
@@ -2292,7 +2345,7 @@
     function finish() {
       if (sequence !== buySequence || mode !== settings.oneClick || document.hidden || location.href !== url ||
           performance.now() - started > 2000 || !under() || !(total <= walletMoney())) return;
-      if (market && (!row.isConnected || (!row.contains(price) && !row.contains(input)))) {
+      if (market && (!row.isConnected || (!price.getClientRects().length && !input.getClientRects().length))) {
         const yes = marketStrip();
         if (yes) return submitOnce(yes);
         if (!row.isConnected || identity() !== seller) {
@@ -2372,10 +2425,10 @@
     const nodes = [el('h3', { text: '1-Click Buy (No Confirmation)' }),
       ...modes.map(([value, label]) => el('label', { class: 'choice' },
         el('input', { type: 'radio', name: 'one-click', value, checked: settings.oneClick === value, 'data-ttt-one-click': value,
-          onchange: () => { settings.oneClick = value; saveSettings(); scheduleRender(); } }), label)),
+          onchange: () => { settings.oneClick = value; saveSettings(); scheduleScan(); scheduleRender(); } }), label)),
       note('This device only, never synced. Even when on, a purchase still needs your own click on one visible listing, and Hub never retries or buys in the background.')];
     if (purchaseStatus) nodes.push(note('Last Buy on this page — ' + purchaseStatus));
-    nodes.push(note('On Item Market and Bazaar, clicking Buy can immediately spend your money. Eligible deals only requires a price strictly below your buy ceiling, or a resale deal you opted into below with fresh Torn shop quotes. Unrecognised or changed listings keep normal confirmation.'));
+    nodes.push(note('A green Item Market Buy button means one click can spend your money. Bazaar purchases can also be immediate. Eligible deals only requires a price strictly below your buy ceiling, or a resale deal you opted into below with fresh Torn shop quotes. Unrecognised or changed listings keep normal confirmation.'));
     return nodes;
   }
 
