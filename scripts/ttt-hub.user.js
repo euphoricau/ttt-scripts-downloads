@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.13.10
+// @version      0.13.12
 // @description  TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -43,7 +43,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.13.10';
+  const VERSION = '0.13.12';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -106,8 +106,30 @@
     GM_addValueChangeListener(key, (_name, _old, _new, remote) => { if (remote) callback(); });
   }
 
+  // Device settings (position, theme, alerts, Auto Connect and the purchase toggles) stay on this device: they are
+  // never synced and hold no key, token or other credential. Each save carries savedAt, so the newest copy wins.
+  // Torn PDA: GM storage may be missing or empty in a new tab and gives no cross-tab change events, so the same
+  // settings object is also mirrored in this origin's localStorage, and tabs re-read it on resume and while visible.
+  const DEVICE_MIRROR = 'ttt.hub.device.v1';
+  // GM helpers can be available in one PDA tab but absent in another.
+  const mirrorDevice = IS_PDA;
+  const plainSaved = (value) => (value && typeof value === 'object' && !Array.isArray(value) ? value : null);
+  const savedStamp = (value) => (Number.isSafeInteger(value?.savedAt) && value.savedAt > 0 && value.savedAt <= Date.now() + 86400000 ? value.savedAt : 0);
+  function readMirror() {
+    if (!mirrorDevice) return null;
+    try { return plainSaved(JSON.parse(localStorage.getItem(DEVICE_MIRROR))); } catch (_) { return null; }
+  }
+  function writeMirror(value) {
+    if (!mirrorDevice) return;
+    try { localStorage.setItem(DEVICE_MIRROR, JSON.stringify(value)); } catch (_) { /* GM storage still has it */ }
+  }
+  function storedSettings() {
+    const gm = plainSaved(load(SETTINGS_KEY, null));
+    const mirror = readMirror();
+    return mirror && (!gm || savedStamp(mirror) > savedStamp(gm)) ? mirror : gm || {};
+  }
   function loadSettings() {
-    const saved = load(SETTINGS_KEY, {}) || {};
+    const saved = storedSettings();
     const fraction = (value, fallback) => (Number.isFinite(value) && value >= 0 && value <= 1 ? value : fallback);
     return {
       dock: ['left', 'right', 'float'].includes(saved.dock) ? saved.dock : DEFAULTS.dock,
@@ -130,10 +152,36 @@
       // deals. Each is off unless the player turns it on here. Device-local, never synced.
       resaleNpc: saved.resaleNpc === true,
       resaleExport: saved.resaleExport === true,
+      savedAt: savedStamp(saved),
     };
   }
   let settings = loadSettings();
-  const saveSettings = () => save(SETTINGS_KEY, settings);
+  // Seed from a pre-0.13.12 record only. Never publish a new tab's defaults.
+  if (mirrorDevice && !settings.savedAt && Object.keys(storedSettings()).length) settings.savedAt = 1;
+  // What this tab last read or wrote. A save writes only the fields this tab changed since then, over the latest
+  // stored copy, so a stale tab (a drag in an old PDA tab, say) never puts back options changed elsewhere.
+  let settingsBase = JSON.parse(JSON.stringify(settings));
+  function saveSettings() {
+    const latest = loadSettings();
+    const next = { ...latest, ownButtons: { ...latest.ownButtons } };
+    for (const key of Object.keys(settings)) {
+      if (key !== 'ownButtons' && key !== 'savedAt' && settings[key] !== settingsBase[key]) next[key] = settings[key];
+    }
+    for (const id of new Set([...Object.keys(settings.ownButtons), ...Object.keys(settingsBase.ownButtons)])) {
+      if (Boolean(settings.ownButtons[id]) === Boolean(settingsBase.ownButtons[id])) continue;
+      if (settings.ownButtons[id]) next.ownButtons[id] = true; else delete next.ownButtons[id];
+    }
+    next.savedAt = Math.max(Date.now(), latest.savedAt + 1);
+    settings = next;
+    settingsBase = JSON.parse(JSON.stringify(next));
+    save(SETTINGS_KEY, next);
+    writeMirror(next);
+  }
+  // Transient PDA GM storage: put the newest copy back wherever it is missing or older.
+  if (mirrorDevice && settings.savedAt) {
+    if (savedStamp(plainSaved(load(SETTINGS_KEY, null))) !== settings.savedAt) save(SETTINGS_KEY, settings);
+    if (savedStamp(readMirror()) !== settings.savedAt) writeMirror(settings);
+  }
 
   // ---- Small helpers ----
   const clamp = (value, min, max) => Math.min(Math.max(value, min), Math.max(min, max));
@@ -1049,7 +1097,8 @@
     for (let row = node.closest(rows); row; row = row.parentElement?.closest(rows)) {
       const id = rowId(row);
       if (id !== null) return id;
-      seller ||= row.matches('[class*="sellerRow"]');
+      seller ||= row.matches('[class*="sellerRow"]') || (IS_PDA && row.matches('li[class*="rowWrapper"]') &&
+        !!row.querySelector('[class*="buyButton_"],[class*="buyActions_"],[aria-label="Buy" i]'));
     }
     if (!seller) return null;
     return selected || expandedItem(node);
@@ -1158,7 +1207,8 @@
     if (container.matches(sellerRowSelector)) {
       // Compact Item Market rows can present only a number or "Available: 12".
       const available = new Set();
-      for (const n of container.querySelectorAll('[class*="available_"],[data-available],[class*="stock_"]')) {
+      const mobileQty = IS_PDA ? ',[class*="quantity_" i],[class*="qty_" i],[class*="amount_" i],[class*="availableMobile_" i]' : '';
+      for (const n of container.querySelectorAll('[class*="available_"],[data-available],[class*="stock_"]' + mobileQty)) {
         if (!n.getClientRects().length) continue;
         const raw = n.dataset.available || n.innerText || n.getAttribute('aria-label') || '';
         const m = raw.trim().match(/^(?:(?:available|stock|in stock)\s*:?\s*|[x×]\s*)?([\d,]+)(?:\s*(?:available|in stock|left|[x×]))?$/i);
@@ -1183,7 +1233,7 @@
       const outer = start.closest('[class^="item_"],[class*=" item_"],[class*="itemCard"],[class*="bazaarItem"],.items-list > li');
       if (outer && listingPrices(outer, priceSel).length === 1 && quantityInput(outer)) return outer;
     }
-    const seller = start.closest(sellerRowSelector);
+    const seller = marketRow(start);
     if (seller && priceSel === priceSelector) {
       const visible = listingPrices(seller, priceSel);
       return visible.length === 1 && visible[0] === start ? seller : null;
@@ -1203,7 +1253,7 @@
       const skipped = { 'no visible quantity field': 0, 'quantity typed by you': 0, 'stock unknown': 0, 'money unknown': 0, 'cannot afford one': 0 };
       for (const { container, unit } of hits) {
         if (!positive(unit)) continue;
-        const input = container && quantityInput(container);
+        const input = container && quantityInput(orderPanel(container));
         if (!input) { skipped['no visible quantity field']++; continue; }
         if (!untouched(input)) { skipped['quantity typed by you']++; continue; }
         const stock = listedStock(container, input);
@@ -1287,7 +1337,25 @@
   }
   // The desktop grid virtualizes rows. Keep the controls inside each card, without changing row heights.
   const desktopCards = new Map();
+  const pdaStrips = new Map();
+  function renderPdaStrips(cards) {
+    for (const [card,strip] of pdaStrips) if (!cards.has(card)) {
+      strip.remove();
+      card.removeAttribute('data-ttt-pda-card');
+      card.removeAttribute('data-ttt-quotes');
+      pdaStrips.delete(card);
+    }
+    for (const [card,id] of cards) {
+      if (!pdaStrips.has(card)) {
+        card.setAttribute('data-ttt-pda-card','');
+        pdaStrips.set(card,el('div',{'data-ttt-price-strip':'',role:'group'}));
+      }
+      updatePriceStrip(card,pdaStrips.get(card),id);
+    }
+  }
   const desktopCss = `
+    [data-ttt-pda-card][data-ttt-quotes]{position:relative!important;box-sizing:border-box!important;padding-bottom:20px!important}
+    [data-ttt-pda-card] > [data-ttt-price-strip]{pointer-events:none;right:48px}
     [data-ttt-inline-card]{position:relative!important;box-sizing:border-box!important;padding-right:49px!important}
     [data-ttt-inline-card] [data-testid="description"]{min-width:0!important;max-width:100%;overflow:hidden}
     [data-ttt-inline-card] [data-testid="name"]{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -1440,6 +1508,7 @@
     const assist = resaleAssist();
     if (((market || bazaar) && (prefs.npc || assist)) || (listingVenue() && Object.values(prefs.pricing || {}).some(r=>r[listingVenue()]?.mv))) refreshPrices();
     const found = new Set(), cards = new Set(), hits = [], badges = new Map();
+    const pdaCards = new Map();
     let checked = 0, unmatched = 0, flagged = 0;
     const desktop = bazaar && desktopEnabled();
     renderDesktopCards(desktop);
@@ -1460,6 +1529,10 @@
         if (!id) { if (shown) unmatched++; continue; }
         if (shown) checked++;
         const label = deal(id, unit);
+        if (IS_PDA && card && shown) {
+          const host = card.closest('[data-testid="item"],[class^="item_"],[class*=" item_"],[class*="itemCard"],[class*="bazaarItem"]');
+          pdaCards.set(host && host.querySelectorAll('[class*="itemDescription_"]').length <= 1 ? host : card,id);
+        }
         const eligible = assistable(id, unit);
         if ((label || eligible) && shown) flagged++;
         if (eligible) hits.push({ container: listingBox(card || node, selector), unit });
@@ -1472,7 +1545,7 @@
         if (card) {
           cards.add(card);
           if (card.dataset.tttBazaarDeal !== label) card.dataset.tttBazaarDeal = label;
-          if (card.closest('[data-ttt-inline-card]')) continue;
+          if (IS_PDA || card.closest('[data-ttt-inline-card]')) continue;
         }
         found.add(node);
         if (node.dataset.tttDeal !== label) node.dataset.tttDeal = label;
@@ -1489,6 +1562,7 @@
       if (active && assist && prices.size && !freshQuotes()) text += ' · shop prices are over 24 hours old, so resale quick buy is paused';
       diagnose('listings', text);
     }
+    if (IS_PDA) renderPdaStrips(pdaCards);
     populateQuantities(hits);
     paintQuickBuys(market);
     placeBadges(badges);
@@ -1524,14 +1598,15 @@
       '[data-ttt-resale-badge] svg{display:block;width:18px;height:12px}'
     }));
     observer = new MutationObserver(scheduleScan);
+    if (IS_PDA) document.addEventListener('click', rememberCart, true);
     document.addEventListener('click', manualBuy, true);
     // A quantity the player typed is theirs: Auto Populate QTY never touches it again.
     document.addEventListener('input', event => {
       const input = event.composedPath()[0];
       if (event.isTrusted && input instanceof HTMLInputElement) typedQty.add(input);
-      const row = input.closest?.(sellerRowSelector);
+      const row = marketRow(input);
       if (row && oneClickActive('market') && /[?&]sid=itemmarket(?:&|$)/i.test(location.search)) {
-        if (event.isTrusted) paintQuickBuys(true,row);
+        if (event.isTrusted) paintQuickBuys(true,orderPanel(row));
         else scheduleScan();
       }
     }, true);
@@ -2219,14 +2294,41 @@
   const usableBuy = b => b.isConnected && b.getClientRects().length && !b.matches(':disabled,[aria-disabled="true"]')
     && !b.closest('[hidden],[inert],[aria-hidden="true"]') && getComputedStyle(b).visibility === 'visible';
   let buySequence = 0, lastPurchase = -Infinity;
+  // PDA keeps the seller visible and mounts the order form underneath it.
+  // Only associate a separate sibling if a tap inserted it in this exact gap.
+  let pdaCart;
+  function orderPanel(row) {
+    if (!pdaCart || pdaCart.row !== row || pdaCart.url !== location.href || !row.isConnected) return row;
+    const panel = row.nextElementSibling;
+    return panel && panel !== pdaCart.next && panel.nextElementSibling === pdaCart.next &&
+      !listingPrices(panel,priceSelector).length && /do you want to buy/i.test(panel.innerText) ? panel : row;
+  }
+  function marketRow(node) {
+    if (IS_PDA && pdaCart && orderPanel(pdaCart.row).contains(node)) return pdaCart.row;
+    return (IS_PDA && node.closest?.('[class*="rowWrapper"]')) || node.closest?.(sellerRowSelector);
+  }
+  function rememberCart(event) {
+    if (!event.isTrusted || !/[?&]sid=itemmarket(?:&|$)/i.test(location.search)) return;
+    const row = marketRow(event.target);
+    if (!row || quantityInput(orderPanel(row)) || listingPrices(row,priceSelector).length !== 1) return;
+    pdaCart = {row,next:row.nextElementSibling,url:location.href};
+    scheduleScan();
+  }
+  function pdaQuestion(panel,input) {
+    for (let box = input.parentElement; box && panel.contains(box); box = box.parentElement) {
+      const name = box.innerText.replace(/\s+/g,' ').match(/do you want to buy\s+(.+?)\s*\?/i)?.[1];
+      if (name) return {box,name:name.trim().toLowerCase()};
+    }
+  }
   const isBuy = b => /^buy(?: now| item(?:s)?| this item)?$/i.test(controlText(b)) ||
     (b.matches('[class*="buyButton_"],[data-testid="buy-button"],a.buy-link') && /^buy\b/i.test(controlText(b) || 'Buy'));
   function paintQuickBuys(market, scope = document) {
     const ready = new Set();
     if (market && oneClickActive('market') && !/view=(?:add|sell|manage|edit)/i.test(location.hash)) {
       for (const row of scope === document ? document.querySelectorAll(sellerRowSelector) : [scope]) {
-        for (const b of row.querySelectorAll(buyControls)) {
-          if (b.closest(sellerRowSelector) !== row || !isBuy(b) || !usableBuy(b)) continue;
+        const panel = orderPanel(row);
+        for (const b of panel.querySelectorAll(buyControls)) {
+          if ((scope === document && marketRow(b) !== row) || !isBuy(b) || !usableBuy(b)) continue;
           const plan = buyPlan(b,true,false,location.href,settings.oneClick);
           if (!plan) continue;
           ready.add(b);
@@ -2268,13 +2370,14 @@
     watchConfirmation(event,forwardedBuy,buy,market,url,mode,sequence,plan);
   }
   function buyPlan(buy,market,bazaar,url,mode,report = () => {}) {
-    const row = market ? buy.closest(sellerRowSelector) : buy.closest('[data-testid="item"]') ||
+    const row = market ? marketRow(buy) : buy.closest('[data-testid="item"]') ||
       buy.closest('[class^="item_"],[class*=" item_"],[class*="itemCard"],[class*="bazaarItem"],.items-list > li') || buy.closest(bazaarCards);
     if (!row || row.querySelector('[class*="isBlockedForBuying_"]')) return;
     const menu = bazaar && buy.closest('[data-testid="buy-menu"]');
     const prices = menu && listingPrices(menu,bazaarPrices).length ? listingPrices(menu,bazaarPrices) :
       listingPrices(row, market ? priceSelector : bazaarPrices);
-    const input = quantityInput(row);
+    const panel = market ? orderPanel(row) : row;
+    const input = quantityInput(panel);
     if (!input || prices.length !== 1) {
       report(!input ? 'Waiting for a visible quantity field.' : 'Could not identify a single listing price.');
       return;
@@ -2290,10 +2393,15 @@
       report(!under() ? 'Listing is not eligible: not below your buy ceiling and no opted-in resale deal with fresh quotes.' : 'Check the quantity, item, price, available stock and your money.');
       return;
     }
-    return {row,input,price,identify,readPrice,amount,id,unit,qty,stock,total,under};
+    const question = market && IS_PDA && pdaQuestion(panel,input);
+    // The cart icon precedes the quantity field. Only the form's Buy may submit.
+    if (question && (!question.box.contains(buy) || !(input.compareDocumentPosition(buy) & Node.DOCUMENT_POSITION_FOLLOWING))) return;
+    if (question && names.get(question.name) && names.get(question.name) !== Number(id)) return;
+    if (panel !== row && !question) return;
+    return {row,input,price,identify,readPrice,amount,id,unit,qty,stock,total,under,panel,question};
   }
   function watchConfirmation(event,forwardedBuy,buy,market,url,mode,sequence,plan) {
-    const {row,input,price,identify,readPrice,amount,id,unit,qty,stock,total,under} = plan;
+    const {row,input,price,identify,readPrice,amount,id,unit,qty,stock,total,under,panel,question} = plan;
     buyStatus('No matching confirmation appeared for this listing.');
     const product = ((market && prices.get(Number(id))?.name) || row.querySelector('img[alt], [class*="itemName"]')?.alt ||
       catalogueData.items?.find(i => String(i.id) === String(id))?.name || '').trim().toLowerCase();
@@ -2304,10 +2412,10 @@
     // Pin the position between the original neighbours. Never search other sellers for Yes.
     const wrapper = market && row.closest('li[class*="rowWrapper"]');
     const anchor = wrapper || row;
-    if (wrapper && [...wrapper.querySelectorAll(buyControls)].filter(b => isBuy(b) && usableBuy(b)).length !== 1) return;
+    if (!question && wrapper && [...wrapper.querySelectorAll(buyControls)].filter(b => isBuy(b) && usableBuy(b)).length !== 1) return;
     const list = anchor.parentElement, prev = anchor.previousElementSibling, next = anchor.nextElementSibling;
     const slotControls = 'button, a, [role="button"], input[type="button"], input[type="submit"]';
-    const oldControls = new Set([...anchor.querySelectorAll(slotControls)].filter(usableBuy));
+    const oldControls = new Set([...anchor.querySelectorAll(slotControls),...panel.querySelectorAll(slotControls)].filter(usableBuy));
     // Buy ceilings also work before a shop catalogue has been fetched.
     const imageNames = market && !names.get(product) ? new Set([...document.querySelectorAll(
       'img[alt][src*="/items/' + id + '/"],img[alt][data-src*="/items/' + id + '/"]'
@@ -2323,16 +2431,24 @@
           quantityInput(slot)) return;
       const shownId = rowId(slot);
       if (shownId === false || (shownId && String(shownId) !== String(id))) return;
+      return matchingYes(slot,itemName);
+    }
+    function matchingYes(slot,expectedName) {
       const messages = [...slot.querySelectorAll('[class*="confirmMessage_"]')].filter(usableBuy);
       if (messages.length > 1) return;
-      const message = messages[0] || slot;
+      let message = messages[0] || slot;
       const controls = [...message.querySelectorAll(slotControls)].filter(usableBuy);
       const yes = controls.filter(b => /^yes$/i.test(controlText(b)));
       if (yes.length !== 1 || oldControls.has(yes[0]) ||
           controls.filter(b => /^no$/i.test(controlText(b))).length !== 1) return;
+      if (question && !messages.length) {
+        message = yes[0].parentElement;
+        while (message !== slot && !/buy\s*[\d,]+\s*[x×]/i.test(message.innerText)) message = message.parentElement;
+        if (!controls.some(b => message.contains(b) && /^no$/i.test(controlText(b)))) return;
+      }
       const text = message.innerText.replace(/\s+/g, ' ').trim();
       const prompt = text.match(/^buy\s*([\d,]+)\s*[x×]\s*(.+?)\s*for\s*\$\s*([\d,]+)\s*\?\s*yes\s*no(?:\s*[×✕x])?$/i);
-      if (!prompt || wholeNumber(prompt[1]) !== qty || prompt[2].trim().toLowerCase() !== itemName ||
+      if (!prompt || wholeNumber(prompt[1]) !== qty || prompt[2].trim().toLowerCase() !== expectedName ||
           wholeNumber(prompt[3]) !== total) return;
       return yes[0];
     }
@@ -2342,9 +2458,23 @@
       (/^(yes|confirm|confirm purchase|yes,? buy|yes,? buy now)$/i.test(controlText(b)) ||
        (b.matches('[class*="confirmButton_"]') && /^(?:yes\b|confirm\b|$)/i.test(controlText(b)))));
     if (candidates(row).length) return;
+    const afterPanel = panel.nextElementSibling;
     function finish() {
       if (sequence !== buySequence || mode !== settings.oneClick || document.hidden || location.href !== url ||
           performance.now() - started > 2000 || !under() || !(total <= walletMoney())) return;
+      if (question) {
+        if (!row.isConnected || identity() !== seller || !row.contains(price) || identify() !== id ||
+            readPrice() !== unit || amount() !== qty || listedStock(row,input) !== stock ||
+            (itemName && question.name !== itemName)) return;
+        const slot = panel === row ? row : row.nextElementSibling;
+        if (!slot || slot.nextElementSibling !== afterPanel || (panel !== row && listingPrices(slot,priceSelector).length)) return;
+        const shown = rowId(slot);
+        if (shown === false || (shown && String(shown) !== String(id))) return;
+        const yes = matchingYes(slot,question.name);
+        if (yes && !quantityInput(slot)) return submitOnce(yes);
+        requestAnimationFrame(finish);
+        return;
+      }
       if (market && (!row.isConnected || (!price.getClientRects().length && !input.getClientRects().length))) {
         const yes = marketStrip();
         if (yes) return submitOnce(yes);
@@ -3600,12 +3730,26 @@
     window.addEventListener('resize', scheduleRender);
     document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && panelTab) { closePanel(); button.focus(); } });
     document.addEventListener('pointerdown', (event) => { if (panelTab && !event.composedPath().includes(host)) closePanel(); }, true);
-    onRemoteChange(SETTINGS_KEY, () => {
-      settings = loadSettings();
+    // Another tab saved device settings. Follow only a copy newer than this tab's.
+    const refreshSettings = () => {
+      const next = loadSettings();
+      if (next.savedAt <= settingsBase.savedAt) return;
+      settings = next;
+      settingsBase = JSON.parse(JSON.stringify(next));
       scheduleScan();
       for (const id of scripts.keys()) send('ttt-hub:registered', { id, ownButton: ownButton(id) });
       scheduleRender();
+    };
+    onRemoteChange(SETTINGS_KEY, refreshSettings);
+    // Where GM change events are missing (Torn PDA), localStorage events, resuming the tab and a light check while
+    // visible pick up changes from other tabs.
+    window.addEventListener('storage', (event) => {
+      if (event.key === null || event.key === DEVICE_MIRROR || String(event.key).includes(SETTINGS_KEY)) refreshSettings();
     });
+    window.addEventListener('pageshow', refreshSettings);
+    window.addEventListener('focus', refreshSettings);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshSettings(); });
+    if (mirrorDevice) setInterval(() => { if (!document.hidden) refreshSettings(); }, 3000);
     onRemoteChange(NOTICE_STATE_KEY, () => { noticeState = loadNoticeState(); scheduleRender(); });
     onRemoteChange(NOTICE_CACHE_KEY, () => refreshNotices());
     refreshCatalogue();
