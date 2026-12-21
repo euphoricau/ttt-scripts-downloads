@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.13.7
+// @version      0.13.8
 // @description  TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -43,7 +43,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.13.7';
+  const VERSION = '0.13.8';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -121,6 +121,7 @@
       autoConnect: saved.autoConnect !== false,
       // Device-local purchase assist, off unless the player turns it on here. Never synced.
       autoQty: saved.autoQty === true,
+      desktopBazaar: saved.desktopBazaar !== false,
       // 1-Click Buy (No Confirmation): 'off' (default), 'eligible' (buy ceiling plus any resale source opted into below)
       // or 'all'. 0.13.5 called the restricted mode 'ceiling'; it becomes 'eligible' with both resale sources still off,
       // so nothing that wasn't eligible before becomes eligible. Device-local.
@@ -1075,8 +1076,8 @@
   }
   // A virtualized bazaar row can contain several unrelated item cards.
   // Keep the price and item ID inside one card, including the mobile layout.
-  const bazaarCards = '[class*="itemDescription_"], [class^="item_"], [class*=" item_"], [class*="itemCard"], [class*="bazaarItem"], .items-list > li';
-  const bazaarPrices = priceSelector + ', [class^="price_"], [class*=" price_"], [class*="priceMobile_"], [class*="itemPrice_"]';
+  const bazaarCards = '[data-testid="item"], [class*="itemDescription_"], [class^="item_"], [class*=" item_"], [class*="itemCard"], [class*="bazaarItem"], .items-list > li';
+  const bazaarPrices = priceSelector + ', [data-testid="price"], [data-testid="buy-item-price"], [class^="price_"], [class*=" price_"], [class*="priceMobile_"], [class*="itemPrice_"]';
   function bazaarUnitPrice(node) {
     if (node.hasAttribute('data-unit-price')) return unitPrice(node);
     // On mobile the first child holds the price. Later children can be
@@ -1111,7 +1112,10 @@
     // A sibling image can sit outside the description. Never reach up
     // to a shared grid row to infer one item's identity from another.
     const outer = card.parentElement?.closest(bazaarCards + ',[data-item-id],[data-itemid],li[data-item]');
-    return outer && outer.querySelectorAll('[class*="itemDescription_"]').length <= 1 ? rowId(outer) : null;
+    const siblingId = outer && outer.querySelectorAll('[class*="itemDescription_"]').length <= 1 ? rowId(outer) : null;
+    if (siblingId !== null) return siblingId;
+    const name = (outer || card).querySelector('[data-testid="name"],[data-testid="buy-item-name"]')?.textContent;
+    return name && names.get(name.trim().toLowerCase()) ? String(names.get(name.trim().toLowerCase())) : null;
   }
   const markedCards = new Set();
   const marked = new Set();
@@ -1146,6 +1150,11 @@
   // Stock on offer: the field's max, else one "N available / in stock / left" or "xN" in the listing. Else unknown.
   function listedStock(container, input) {
     const max = wholeNumber(input.max || input.getAttribute('max'));
+    const stockLabel = container.querySelector('[data-testid="amount-value"],[data-testid="buy-item-amount"]');
+    if (stockLabel) {
+      const available = wholeNumber(stockLabel.textContent.match(/[\d,]+/)?.[0]);
+      if (Number.isSafeInteger(available)) return Math.min(available,positive(max) ? max : Infinity);
+    }
     if (container.matches(sellerRowSelector)) {
       // Compact Item Market rows can present only a number or "Available: 12".
       const available = new Set();
@@ -1276,6 +1285,118 @@
     }
     for (const [host, best] of wanted) placeBadge(host, best);
   }
+  // The desktop grid virtualizes rows. Keep the controls inside each card, without changing row heights.
+  const desktopCards = new Map();
+  const desktopCss = `
+    [data-ttt-inline-card]{position:relative!important;box-sizing:border-box!important;padding-right:49px!important}
+    [data-ttt-inline-card] [data-testid="description"]{min-width:0!important;max-width:100%;overflow:hidden}
+    [data-ttt-inline-card] [data-testid="name"]{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    [data-ttt-inline-card] > [data-ttt-resale-badge]{right:51px!important}
+    [data-ttt-inline-card] [data-ttt-deal]::after{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    [data-ttt-inline-cart]{position:absolute;inset:1px 1px 1px auto;width:46px;display:grid;grid-template-rows:minmax(21px,1fr) 22px 20px;
+      background:#15171c;border-left:1px solid #ffffff22;z-index:4;align-items:stretch;border-radius:0 4px 4px 0}
+    [data-ttt-inline-cart] :is(button,input){box-sizing:border-box!important;padding:0!important;margin:0!important;width:100%!important;
+      min-width:0!important;min-height:0!important;height:100%!important;text-align:center;line-height:1!important;
+      font:600 12px Arial,sans-serif!important;color:#fff!important;background:#0c0d11!important;border:0!important;border-radius:0!important}
+    [data-ttt-inline-cart] button{cursor:pointer;color:#99d8ff!important;background:#293445!important}
+    [data-ttt-inline-cart] button:last-child{color:#ffbd69!important;background:#242429!important;font-size:10px!important}
+    [data-ttt-inline-cart] button:hover{filter:brightness(1.35)}
+    [data-ttt-inline-cart] button:disabled{opacity:.45;cursor:default}
+    [data-ttt-inline-cart] :focus-visible{outline:2px solid #ae91ff!important;outline-offset:-2px}
+  `;
+  const desktopEnabled = () => settings.desktopBazaar && !IS_PDA && innerWidth >= 800 &&
+    (location.pathname === '/bazaar.php' || /[?&]sid=bazaar(?:&|$)/i.test(location.search)) &&
+    !/add|manage|edit/i.test(location.hash);
+  function cardDetails(card) {
+    const menu = card.querySelector('[data-testid="buy-menu"]');
+    const price = menu && listingPrices(menu,bazaarPrices).length ? listingPrices(menu,bazaarPrices) : listingPrices(card, bazaarPrices);
+    if (price.length !== 1) return null;
+    const name = (menu?.querySelector('[data-testid="buy-item-name"]') || card.querySelector('[data-testid="name"],[class*="itemName"]'))?.textContent.trim()
+      || card.querySelector('img[alt]')?.alt.trim();
+    const id = bazaarItemId(card);
+    const unit = bazaarUnitPrice(price[0]);
+    const stockText = (menu?.querySelector('[data-testid="buy-item-amount"]') || card.querySelector('[data-testid="amount-value"]'))?.textContent;
+    const stock = stockText ? wholeNumber(stockText.match(/[\d,]+/)?.[0]) : listedStock(card, {getAttribute:()=>null});
+    if (!name || !positive(unit) || !positive(stock) || id === false) return null;
+    return { name, id, unit, stock, key:JSON.stringify([location.href,name,id,unit,stock]) };
+  }
+  function unmountCart(card) {
+    desktopCards.get(card)?.bar.remove();
+    desktopCards.delete(card);
+    card.removeAttribute('data-ttt-inline-card');
+  }
+  function renderDesktopCards(enabled) {
+    const keep = new Set();
+    if (enabled) for (const open of document.querySelectorAll('#bazaarRoot [data-testid="activate-buy-button"],[data-testid="bazaar-items"] [data-testid="activate-buy-button"]')) {
+      const card = open.closest('[data-testid="item"]') || open.closest(bazaarCards);
+      if (!card || open.matches(':disabled,[aria-disabled="true"]') || card.querySelectorAll('[data-testid="activate-buy-button"]').length !== 1 ||
+          card.querySelector('[data-testid="buy-menu"],[data-testid="buy-confirmation"],[data-testid="loading-indicator"],[class*="isBlockedForBuying_"]')) continue;
+      const info = cardDetails(card);
+      if (!info) continue;
+      keep.add(card);
+      const old = desktopCards.get(card);
+      if (old?.key === info.key && old.open === open && old.bar.parentNode === card) { old.update(); continue; }
+      if (old) unmountCart(card);
+      const qty = el('input',{type:'text',inputmode:'numeric',maxlength:10,'aria-label':'Quantity for '+info.name});
+      qty.defaultValue = '1';
+      const buy = el('button',{type:'button',text:'Buy','aria-label':'Buy '+info.name});
+      const max = el('button',{type:'button',text:'MAX','aria-label':'Max quantity for '+info.name});
+      const bar = el('div',{'data-ttt-inline-cart':'',role:'group','aria-label':info.name},qty,buy,max);
+      const limit = () => Math.min(info.stock,Math.floor(walletMoney()/info.unit));
+      function update() {
+        const n = wholeNumber(qty.value), capacity = limit();
+        const unavailable = !positive(n) || n > info.stock || (Number.isFinite(capacity) && n > capacity);
+        if (max.disabled !== !positive(capacity)) max.disabled = !positive(capacity);
+        if (buy.disabled !== unavailable) buy.disabled = unavailable;
+        buy.title = positive(n) ? 'Buy '+n+' × '+info.name+' for '+money(n*info.unit) : 'Enter a quantity';
+      }
+      qty.addEventListener('input',update);
+      bar.addEventListener('click', e => {
+        e.stopPropagation();
+        if (!e.isTrusted || e.detail > 1 || e.button || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
+        if (!desktopEnabled() || cardDetails(card)?.key !== info.key || !card.contains(open)) { scheduleScan(); return; }
+        if (e.target === max && positive(limit())) {
+          typedQty.add(qty); qty.value = String(limit()); update();
+        } else if (e.target === buy && !buy.disabled) {
+          const n = wholeNumber(qty.value);
+          if (positive(n) && n <= info.stock && n <= limit()) openDesktopOrder(e,card,open,info,n);
+          else if (!Number.isFinite(limit())) { unmountCart(card); open.click(); }
+        }
+      });
+      card.setAttribute('data-ttt-inline-card','');
+      card.append(bar);
+      desktopCards.set(card,{bar,open,key:info.key,update});
+      update();
+    }
+    for (const card of desktopCards.keys()) if (!keep.has(card)) unmountCart(card);
+  }
+  let desktopOrder = 0;
+  function openDesktopOrder(event,card,open,info,n) {
+    if (open.matches(':disabled,[aria-disabled="true"]') || document.hidden || performance.now()-lastPurchase < 750) return;
+    const serial = ++desktopOrder, start = performance.now();
+    unmountCart(card);
+    open.click();
+    function transfer() {
+      if (serial !== desktopOrder || !desktopEnabled() || document.hidden || !card.isConnected || performance.now()-start > 700) return;
+      const menu = card.querySelector('[data-testid="buy-menu"]');
+      const native = menu?.querySelector('[data-testid="buy-button"]');
+      const input = menu && quantityInput(menu);
+      if (!input || !native) { requestAnimationFrame(transfer); return; }
+      const current = cardDetails(card);
+      if (!current || current.key !== info.key || !(n <= walletMoney()/info.unit) || typedQty.has(input) ||
+          (positive(wholeNumber(input.max)) && n > wholeNumber(input.max))) return;
+      typedQty.add(input);
+      if (wholeNumber(input.value) !== n) setValue(input,n);
+      requestAnimationFrame(() => {
+        if (serial !== desktopOrder || !desktopEnabled() || document.hidden || performance.now()-start > 800 ||
+            !card.contains(native) || !card.contains(input) || !usableBuy(native) || wholeNumber(input.value) !== n ||
+            cardDetails(card)?.key !== info.key || !(n <= walletMoney()/info.unit)) return;
+        manualBuy(event,native);
+        native.click();
+      });
+    }
+    transfer();
+  }
   function scan() {
     scanTimer = null;
     const market = /[?&]sid=itemmarket(?:&|$)/i.test(location.search) && !/view=(?:add|sell|manage)/i.test(location.hash);
@@ -1284,7 +1405,9 @@
     if (((market || bazaar) && (prefs.npc || assist)) || (listingVenue() && Object.values(prefs.pricing || {}).some(r=>r[listingVenue()]?.mv))) refreshPrices();
     const found = new Set(), cards = new Set(), hits = [], badges = new Map();
     let checked = 0, unmatched = 0, flagged = 0;
-    const active = (market || bazaar) && (Object.keys(prefs.targets).length || prefs.npc || assist);
+    const desktop = bazaar && desktopEnabled();
+    renderDesktopCards(desktop);
+    const active = (market || bazaar) && (Object.keys(prefs.targets).length || prefs.npc || assist || desktop);
     if (active) {
       observer.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true,
         attributeFilter: ['src', 'data-src', 'srcset', 'aria-controls', 'alt', 'data-item', 'data-item-id', 'data-itemid', 'data-unit-price', 'data-money', 'data-available', 'max', 'disabled', 'hidden', 'aria-expanded', 'aria-hidden'] });
@@ -1342,6 +1465,10 @@
     if (!scanTimer) scanTimer = setTimeout(scan, 150);
   }
   function startCompanion() {
+    document.head.append(el('style',{text:desktopCss}));
+    addEventListener('resize',scheduleScan);
+    document.addEventListener('click',e=>{ if(e.isTrusted) ++desktopOrder; },true);
+    document.addEventListener('keydown',e=>{ if(e.isTrusted && e.key === 'Escape') ++desktopOrder; },true);
     document.head.append(el('style', { text:
       '[data-ttt-bazaar-deal]{outline:2px solid #bb89ff!important;outline-offset:-2px;background-color:#8c44e429!important}' +
       '[data-ttt-bazaar-deal^="NPC"]{outline-color:#39d899!important;background-color:#12c98629!important}' +
@@ -2046,13 +2173,14 @@
   const usableBuy = b => b.isConnected && b.getClientRects().length && !b.matches(':disabled,[aria-disabled="true"]')
     && !b.closest('[hidden],[inert],[aria-hidden="true"]') && getComputedStyle(b).visibility === 'visible';
   let buySequence = 0, lastPurchase = -Infinity;
-  function manualBuy(event) {
+  function manualBuy(event, forwardedBuy) {
     if (!event.isTrusted || settings.oneClick === 'off') return;
     if (event.detail > 1) return;
     const sequence = ++buySequence;
     if (event.button !== 0 || event.ctrlKey || event.shiftKey || event.altKey || event.metaKey ||
         document.hidden || performance.now() - lastPurchase < 750) return;
-    const buy = event.target.closest?.(buyControls);
+    if (!forwardedBuy && event.target.closest?.('[data-ttt-inline-cart]')) return;
+    const buy = forwardedBuy || event.target.closest?.(buyControls);
     if (!buy || !usableBuy(buy) || !(/^buy(?: now| item(?:s)?| this item)?$/i.test(controlText(buy)) ||
         (buy.matches('[class*="buyButton_"]') && /^buy\b/i.test(controlText(buy) || 'Buy')))) return;
     const url = location.href, mode = settings.oneClick;
@@ -2061,10 +2189,12 @@
     if (!(market || bazaar) || /view=(?:add|sell|manage|edit)/i.test(location.hash) ||
         (bazaar && /add|manage|edit/i.test(location.hash))) return;
     buyStatus('Could not match Buy to a single listing.');
-    const row = market ? buy.closest(sellerRowSelector) :
+    const row = market ? buy.closest(sellerRowSelector) : buy.closest('[data-testid="item"]') ||
       buy.closest('[class^="item_"],[class*=" item_"],[class*="itemCard"],[class*="bazaarItem"],.items-list > li') || buy.closest(bazaarCards);
     if (!row || row.querySelector('[class*="isBlockedForBuying_"]')) return;
-    const prices = listingPrices(row, market ? priceSelector : bazaarPrices);
+    const menu = bazaar && buy.closest('[data-testid="buy-menu"]');
+    const prices = menu && listingPrices(menu,bazaarPrices).length ? listingPrices(menu,bazaarPrices) :
+      listingPrices(row, market ? priceSelector : bazaarPrices);
     const input = quantityInput(row);
     if (!input || prices.length !== 1) {
       buyStatus(!input ? 'Waiting for a visible quantity field.' : 'Could not identify a single listing price.');
@@ -2197,7 +2327,7 @@
       window.removeEventListener('click', afterBuy);
       finish();
     };
-    window.addEventListener('click', afterBuy);
+    if (!forwardedBuy) window.addEventListener('click', afterBuy);
     requestAnimationFrame(() => afterBuy(event));
   }
   function oneClickControls(note) {
@@ -2220,6 +2350,9 @@
     const plural = (n, word) => `${n.toLocaleString('en-US')} ${word}${n === 1 ? '' : 's'}`;
     const nodes = [
       el('h3', { text: 'Pricing' }),
+      !IS_PDA ? check(settings.desktopBazaar, 'Show quantity, Buy and Max on desktop Bazaar cards', value => {
+        settings.desktopBazaar = value; saveSettings(); scheduleScan();
+      }) : null,
       el('a', { class: 'act primary', href: pricingUrl, target: '_blank', rel: 'noopener', 'data-ttt-pricing-link': '1', text: 'Edit in Dashboard · Finance › Pricing ↗' }),
       note('Buy ceilings and listing prices are set on the Dashboard and arrive here through TTT Connect sync.'),
       el('h3', { text: 'NPC and Export prices' }),
