@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TTT Hub
 // @namespace    https://torn.euphoric.live/
-// @version      0.13.13
+// @version      0.13.14
 // @description  TTT notices, reminders and price highlights. Optionally track merits, honors, medals, prayers and city shop buys directly from Torn.
 // @author       EuphoricAU
 // @match        https://www.torn.com/*
@@ -43,7 +43,7 @@
   window.__tttHub = true;
 
   // ---- Config ----
-  const VERSION = '0.13.13';
+  const VERSION = '0.13.14';
   const PROTOCOL = 1;
   const PAGES_URL = 'https://euphoricau.github.io/ttt-scripts-downloads';
   const DASHBOARD_URL = 'https://that-torn-tool.onrender.com/';
@@ -1339,11 +1339,16 @@
   const desktopCards = new Map();
   const pdaStrips = new Map();
   function renderPdaStrips(cards) {
-    for (const [card,strip] of pdaStrips) if (!cards.has(card)) {
+    for (const [card,strip] of pdaStrips) if (!cards.has(card) || !card.isConnected) {
       strip.remove();
       card.removeAttribute('data-ttt-pda-card');
       card.removeAttribute('data-ttt-quotes');
       pdaStrips.delete(card);
+    }
+    // A recycled virtual row can keep a strip from an earlier card: only one strip per card, ours.
+    for (const stray of document.querySelectorAll('[data-ttt-pda-card] [data-ttt-price-strip]')) {
+      const owner = stray.parentElement;
+      if (pdaStrips.get(owner) !== stray) stray.remove();
     }
     for (const [card,id] of cards) {
       if (!pdaStrips.has(card)) {
@@ -1354,8 +1359,10 @@
     }
   }
   const desktopCss = `
-    [data-ttt-pda-card][data-ttt-quotes]{position:relative!important;box-sizing:border-box!important;padding-bottom:20px!important}
-    [data-ttt-pda-card] > [data-ttt-price-strip]{pointer-events:none;right:48px}
+    [data-ttt-pda-card]{position:relative!important;box-sizing:border-box!important}
+    [data-ttt-pda-card][data-ttt-quotes]{padding-bottom:24px!important}
+    [data-ttt-pda-card][data-ttt-quotes] > :is([class*="buyMenu_"],[data-testid="buy-menu"]){align-self:flex-start!important}
+    [data-ttt-pda-card] > [data-ttt-price-strip]{pointer-events:none;left:4px;right:48px;bottom:4px;height:16px;line-height:15px}
     [data-ttt-inline-card]{position:relative!important;box-sizing:border-box!important;padding-right:49px!important}
     [data-ttt-inline-card] [data-testid="description"]{min-width:0!important;max-width:100%;overflow:hidden}
     [data-ttt-inline-card] [data-testid="name"]{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -1412,11 +1419,13 @@
     const amounts = values.map(n => positive(n) ? money(n) : '—');
     const labels = ['Ceiling', 'NPC', 'Export'];
     const full = amounts.map((amount,i) => amount + ' ' + labels[i]).join(' | ');
-    if (strip.parentElement === card && strip.title === full && strip.dataset.width === String(card.clientWidth)) return;
+    if (strip.parentElement === card && strip.dataset.full === full && strip.dataset.width === String(card.clientWidth) &&
+        card.hasAttribute('data-ttt-quotes')) return;
     card.setAttribute('data-ttt-quotes','');
     if (strip.parentElement !== card) card.append(strip);
     strip.dataset.width = String(card.clientWidth);
-    strip.title = full;
+    strip.dataset.full = full;
+    if (IS_PDA) strip.removeAttribute('title'); else strip.title = full;
     strip.setAttribute('aria-label',full);
     const draw = (names, numbers) => strip.replaceChildren(...numbers.flatMap((amount,i) =>
       [...(i ? [' | '] : []), el('span',{text:amount + ' ' + names[i]})]));
@@ -1582,7 +1591,10 @@
           const disabled = !positive(n) || !(n <= limit);
           if (buy.disabled !== disabled) buy.disabled = disabled;
           buy.toggleAttribute('data-ready',info.quick && !disabled);
-          buy.title = disabled ? 'Check quantity' : 'Buy '+n+' for '+money(n*info.unit);
+          // No title on PDA: a touch tooltip can linger after Torn removes the row.
+          const label = disabled ? 'Buy, check quantity' : 'Buy '+n+' for '+money(n*info.unit);
+          if (buy.getAttribute('aria-label') !== label) buy.setAttribute('aria-label',label);
+          buy.removeAttribute('title');
         }
         qty.addEventListener('input',()=>{edited=true;update();});
         bar.addEventListener('click',e=>{
@@ -1666,9 +1678,12 @@
         if (!id) { if (shown) unmatched++; continue; }
         if (shown) checked++;
         const label = deal(id, unit);
-        if (IS_PDA && card && shown) {
+        // PDA: one outer card carries both the price strip and the deal outline, so the strip sits inside it.
+        let pdaCard = null;
+        if (IS_PDA && card) {
           const host = card.closest('[data-testid="item"],[class^="item_"],[class*=" item_"],[class*="itemCard"],[class*="bazaarItem"]');
-          pdaCards.set(host && host.querySelectorAll('[class*="itemDescription_"]').length <= 1 ? host : card,id);
+          pdaCard = host && host.querySelectorAll('[class*="itemDescription_"]').length <= 1 ? host : card;
+          if (shown) pdaCards.set(pdaCard,id);
         }
         const eligible = assistable(id, unit);
         if ((label || eligible) && shown) flagged++;
@@ -1680,8 +1695,9 @@
         }
         if (!label) continue;
         if (card) {
-          cards.add(card);
-          if (card.dataset.tttBazaarDeal !== label) card.dataset.tttBazaarDeal = label;
+          const target = pdaCard || card;
+          cards.add(target);
+          if (target.dataset.tttBazaarDeal !== label) target.dataset.tttBazaarDeal = label;
           if (IS_PDA || card.closest('[data-ttt-inline-card]')) continue;
         }
         found.add(node);
